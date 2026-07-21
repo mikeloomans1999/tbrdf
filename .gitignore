@@ -11,8 +11,8 @@
 *.db
 debug_*
 test_*
-NTriples/
-Turtle/
+NTriples
+Turtle
 test_api.rs
 test_output.hdt.index.v1-1
 test_dir/
