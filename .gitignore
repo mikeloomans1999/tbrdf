@@ -1,0 +1,9 @@
+/target
+main.rs?*
+**/main.rs?*
+*.ttl
+*.ttl.gz
+*.nt
+*.nq
+*.tsv
+*.db
