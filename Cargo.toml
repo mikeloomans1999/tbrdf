@@ -8,7 +8,10 @@ csv = "1.3"
 rayon = "1.8"
 walkdir = "2.4"
 clap = { version = "4.4", features = ["derive"] }
-flate2 = "1.0"
+flate2 = { version = "1.0", features = ["zlib-ng"] }
+fast-float = "0.2"
+ahash = { version = "0.8", features = ["serde"] }
+mimalloc = "0.1"
 rio_turtle = "0.8"
 rio_xml = "0.8"
 rio_api = "0.8"

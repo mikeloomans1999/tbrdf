@@ -1,8 +1,10 @@
 use clap::{Parser, Subcommand};
 use crossbeam_channel::{bounded, Receiver, Sender};
-use flate2::read::GzDecoder;
+use ahash::{AHashMap as HashMap, AHashSet as HashSet};
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use flate2::read::GzDecoder;
+use mimalloc::MiMalloc;
 use rayon::prelude::*;
 use rio_api::formatter::TriplesFormatter;
 use rio_api::model::Triple;
@@ -10,7 +12,9 @@ use rio_api::parser::{QuadsParser, TriplesParser};
 use rio_turtle::{NQuadsParser, NTriplesParser, TurtleParser};
 use rio_xml::{RdfXmlFormatter, RdfXmlParser};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Cursor, Read, Write};
@@ -338,18 +342,13 @@ fn parse_matrix_generic(
                 Ok(f) => f,
                 Err(_) => return,
             };
-            let mut out = BufWriter::with_capacity(32 * 1024 * 1024, file);
-
-            // Write header
-            if is_gzipped {
-                let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-                let _ = write_ttl_header_with_prefixes(&mut encoder, &config_for_writer.prefixes);
-                if let Ok(bytes) = encoder.finish() {
-                    let _ = out.write_all(&bytes);
-                }
+            let mut out: Box<dyn Write> = if is_gzipped {
+                Box::new(GzEncoder::new(BufWriter::with_capacity(32 * 1024 * 1024, file), Compression::fast()))
             } else {
-                let _ = write_ttl_header_with_prefixes(&mut out, &config_for_writer.prefixes);
-            }
+                Box::new(BufWriter::with_capacity(32 * 1024 * 1024, file))
+            };
+
+            let _ = write_ttl_header_with_prefixes(&mut out, &config_for_writer.prefixes);
 
             while let Ok((_, chunk_bytes)) = ttl_rx.recv() {
                 let _ = out.write_all(&chunk_bytes);
@@ -473,7 +472,7 @@ fn parse_matrix_generic(
 
                         for i in matrix.sample_cols_start..rec.len() {
                             if i >= samples_arc.len() { continue; }
-                            if let Ok(val) = rec[i].parse::<f64>() {
+                            if let Ok(val) = fast_float::parse::<f64, _>(&rec[i]) {
                                 if val > 0.0 {
                                     let sample_id = &samples_arc[i];
                                     let mut sample_uri = String::from(&matrix.sample_uri_prefix);
@@ -1069,7 +1068,7 @@ fn format_term_turtle_to_buf(
                 }
                 if &**dt == "http://www.w3.org/2001/XMLSchema#decimal"
                     && value.contains('.')
-                    && value.parse::<f64>().is_ok()
+                    && fast_float::parse::<f64, _>(value.as_bytes()).is_ok()
                 {
                     buf.push_str(value);
                     return;
@@ -1469,6 +1468,7 @@ fn parse_gene_abundances(
 
             chunk_rx.into_iter().par_bridge().for_each(|chunk| {
                 let mut loci = Vec::new();
+                let mut locus_cache: HashMap<Vec<u8>, String> = HashMap::default();
                 let mut data = Vec::with_capacity(chunk.len() * 2);
                 let mut locus_uri = Vec::with_capacity(64);
                 let mut gene_uri = Vec::with_capacity(128);
@@ -1482,7 +1482,8 @@ fn parse_gene_abundances(
                     let gene_id = parts.next().unwrap_or(b"");
                     let locus_tag = gene_id.split(|&b| b == b'_').next().unwrap_or(gene_id);
                     
-                    loci.push(String::from_utf8_lossy(locus_tag).to_string());
+                    let locus_str = locus_cache.entry(locus_tag.to_vec()).or_insert_with(|| String::from_utf8_lossy(locus_tag).to_string()).clone();
+                    loci.push(locus_str);
                     
                     locus_uri.clear();
                     locus_uri.extend_from_slice(b"Locus/");
@@ -1516,7 +1517,7 @@ fn parse_gene_abundances(
                     while let Some(val_bytes) = parts.next() {
                         if i - 1 < samples_shared.len() {
                             if let Ok(val_str) = std::str::from_utf8(val_bytes) {
-                                if let Ok(value) = val_str.parse::<f64>() {
+                                if let Ok(value) = fast_float::parse::<f64, _>(val_str) {
                                     if value > 0.0 {
                                         let sample_col = &samples_shared[i - 1];
                                         sample_uri.clear();
@@ -1679,10 +1680,13 @@ fn parse_genome_abundances(
                     .delimiter(b'\t')
                     .from_reader(&chunk[..]);
 
-                let records: Vec<_> = rdr.records().filter_map(Result::ok).collect();
-                let num_records = records.len();
-                
-                for rec in records {
+                let mut num_records = 0;
+                for result in rdr.records() {
+                    let rec = match result {
+                        Ok(r) => r,
+                        Err(_) => continue,
+                    };
+                    num_records += 1;
                     local_ttl.clear();
                     let bin_id = &rec[0];
                     
@@ -1704,7 +1708,7 @@ fn parse_genome_abundances(
 
                     for i in 1..rec.len() {
                         if i - 1 >= samples_shared.len() { continue; }
-                        if let Ok(value) = rec[i].parse::<f64>() {
+                        if let Ok(value) = fast_float::parse::<f64, _>(&rec[i]) {
                             if value > 0.0 {
                                 let sample_col = &samples_shared[i - 1];
                                 sample_uri.clear();
@@ -1795,7 +1799,7 @@ fn parse_mapping_rates(
             let parts: Vec<&str> = line.split('\t').collect();
             if parts.len() >= 2 {
                 let sample_id = parts[0].trim().to_string();
-                if let Ok(rate) = parts[1].trim().parse::<f64>() {
+                if let Ok(rate) = fast_float::parse::<f64, _>(parts[1].trim()) {
                     stats_map.insert(
                         sample_id,
                         MappingStats {
