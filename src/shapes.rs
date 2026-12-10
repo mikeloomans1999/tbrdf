@@ -9,18 +9,19 @@
 //
 // QSE keeps a property map for every typed node and keys it by the node's full IRI, about 1.5 KB
 // per node. Here a typed node is a hash-table slot keyed by a 128-bit hash of its term (no string
-// is kept) plus one class id, and the second pass appends fixed 12-byte records that are sorted
-// and counted in one scan.
+// is kept) plus one class id, and the second pass appends fixed 16-byte records that are sorted
+// and counted in one scan. The records of one value end up next to each other, so a triple that
+// occurs in several input files counts once, as in the graph that they form together.
 
 use ahash::{AHashMap, RandomState};
 use flate2::read::GzDecoder;
-use memchr::{memchr, memrchr};
+use memchr::{memchr, memchr_iter, memrchr};
 use rayon::prelude::*;
 use std::collections::hash_map;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -58,9 +59,13 @@ const PREFIXES: &[(&str, &str)] = &[
 
 /// Bytes of input in a block
 const CHUNK_BYTES: usize = 16 * 1024 * 1024;
-/// Low bit of the kind of the first record of a triple: the marked records of a node count its
-/// values. It is the low bit so that the records of one value type stay next to each other.
-const VALUE_MARK: u32 = 1;
+/// Top bit of the value of a record on a literal, a blank node or a node without a class, which
+/// is identified by a hash; the value on a node with a class is its node id, which is smaller
+const HASHED: u64 = 1 << 63;
+/// Bits at the end of a hashed value for the id of its datatype, or of the kind "without a class"
+/// or "blank node"
+const TYPE_BITS: u32 = 20;
+const TYPE_MASK: u64 = (1 << TYPE_BITS) - 1;
 
 // ----- // OPTIONS // -----
 
@@ -250,18 +255,22 @@ enum Datatype<'a> {
     Plain,
 }
 
-/// Splits an N-Triples line into subject, predicate and object; empty, comment and malformed
-/// lines give None
-fn parse_line(line: &[u8]) -> Option<(Term<'_>, &[u8], Term<'_>)> {
-    let (subject, rest) = parse_term(skip_blank(line))?;
+/// Splits an N-Triples line into subject, predicate, object and the bytes of the object, which
+/// identify a literal; empty, comment and malformed lines give None
+fn parse_line(line: &[u8]) -> Option<(Term<'_>, &[u8], Term<'_>, &[u8])> {
+    let line = skip_blank(line);
+    let (subject, rest) = parse_term(line)?;
     let (predicate, rest) = parse_iri(skip_blank(rest))?;
-    let (object, rest) = parse_term(skip_blank(rest))?;
+    let start = skip_blank(rest);
+    let (object, rest) = parse_term(start)?;
     // Anything after the object but the final dot or a comment belongs to another format
     let tail = skip_blank(rest);
     if !(tail.is_empty() || tail[0] == b'.' || tail[0] == b'#') {
         return None;
     }
-    Some((subject, predicate, object))
+    let end = line.len() - rest.len();
+    let object_bytes = &line[end - (start.len() - rest.len())..end];
+    Some((subject, predicate, object, object_bytes))
 }
 
 fn skip_blank(bytes: &[u8]) -> &[u8] {
@@ -511,7 +520,7 @@ const MANY: u32 = u32::MAX;
 /// The nodes with a class: a hash-table slot keyed by a 128-bit hash of the node's term and one
 /// class id each
 struct TypedNodes {
-    index: AHashMap<u128, u32>,
+    index: AHashMap<NodeKey, u32>,
     /// Node id -> its only class, or MANY
     classes: Vec<u32>,
     /// Node id -> the classes of the nodes that have several
@@ -537,7 +546,7 @@ impl TypedNodes {
         self.class_nodes.get(class as usize).copied().unwrap_or(0)
     }
 
-    fn get(&self, node: u128) -> Option<u32> {
+    fn get(&self, node: NodeKey) -> Option<u32> {
         self.index.get(&node).copied()
     }
 
@@ -549,7 +558,7 @@ impl TypedNodes {
         }
     }
 
-    fn add(&mut self, node: u128, class: u32) {
+    fn add(&mut self, node: NodeKey, class: u32) {
         let next = self.classes.len() as u32;
         let id = match self.index.entry(node) {
             hash_map::Entry::Occupied(entry) => *entry.get(),
@@ -599,32 +608,48 @@ static NODE_HASH_B: RandomState = RandomState::with_seeds(
     0x3f84_d5b5_b547_0917,
 );
 
-fn node_hash(term: Term) -> u128 {
+/// The two hashes of a node, as a pair rather than a u128: with the node id a slot of the node
+/// table then takes 24 bytes instead of 32
+type NodeKey = (u64, u64);
+
+fn node_hash(term: Term) -> NodeKey {
     let key = match term {
         Term::Iri(label) => (0u8, label),
         Term::Blank(label) => (1u8, label),
         Term::Datatype(_) => unreachable!("a literal is not a node"),
     };
-    ((NODE_HASH_A.hash_one(key) as u128) << 64) | NODE_HASH_B.hash_one(key) as u128
+    (NODE_HASH_A.hash_one(key), NODE_HASH_B.hash_one(key))
 }
 
-/// One value of a node: the node, the property and the value's type, sorted on all three
+/// One value of a node: the node, the property and what identifies the value, sorted on all three
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 struct Record {
     node: u32,
     prop: u32,
-    /// The type twice, plus VALUE_MARK on the first record of a triple
-    kind: u32,
+    value: u64,
 }
 
 impl Record {
-    fn value_type(&self) -> u32 {
-        self.kind >> 1
+    fn new(node: u32, prop: u32, value: Value) -> Self {
+        let value = match value {
+            // A node with a class is known by its id, which tells its classes
+            Value::Node(id) => id as u64,
+            Value::Hashed { kind, hash } => {
+                assert!(kind as u64 <= TYPE_MASK, "{TYPE_BITS} bits hold the ids of classes and datatypes");
+                HASHED | ((hash << TYPE_BITS) & (HASHED - 1)) | kind as u64
+            }
+        };
+        Record { node, prop, value }
     }
+}
 
-    fn is_value(&self) -> bool {
-        self.kind & VALUE_MARK != 0
-    }
+/// What a record knows of its value
+#[derive(Clone, Copy)]
+enum Value {
+    Node(u32),
+    /// A literal, a blank node or a node without a class: a hash of its bytes and the id of its
+    /// datatype or kind
+    Hashed { kind: u32, hash: u64 },
 }
 
 /// The classes and datatypes of values with the kind of each, and the two that are no IRI: a
@@ -672,6 +697,11 @@ struct Extraction {
     types: Types,
     typed: TypedNodes,
     records: Mutex<Vec<Record>>,
+    /// Lines of all inputs: no more records than that
+    lines: u64,
+    /// Lines read in the second pass so far, and whether the record vector has its size
+    seen: u64,
+    sized: bool,
     triples: u64,
     malformed: u64,
 }
@@ -684,22 +714,28 @@ impl Extraction {
             types: Types::new(),
             typed: TypedNodes::new(),
             records: Mutex::new(Vec::new()),
+            lines: 0,
+            seen: 0,
+            sized: false,
             triples: 0,
             malformed: 0,
         }
     }
 
-    /// First pass: the classes of every node. Only the lines whose predicate is the type predicate
-    /// are parsed; the others are told by what follows their subject.
+    /// First pass: the classes of every node and the number of lines. Only the lines whose
+    /// predicate is the type predicate are parsed; the others are told by what follows their
+    /// subject.
     fn read_types(&mut self, reader: &mut impl Read) -> io::Result<()> {
         let type_predicate = format!("<{}>", String::from_utf8_lossy(&self.type_predicate)).into_bytes();
         let mut blocks = Blocks::new(reader, CHUNK_BYTES);
         while let Some(block) = blocks.next_block()? {
+            // The last line of a file may have no line break
+            self.lines += memchr_iter(b'\n', block).count() as u64 + u64::from(block.last() != Some(&b'\n'));
             for line in Lines::new(block) {
                 if !starts_with_predicate(line, &type_predicate) {
                     continue;
                 }
-                if let Some((subject, predicate, object)) = parse_line(line) {
+                if let Some((subject, predicate, object, _)) = parse_line(line) {
                     // A longer predicate with the same start is not the type predicate
                     if predicate == &*self.type_predicate && !matches!(object, Term::Datatype(_)) {
                         let class = self.types.add(node_label(object), TypeKind::Class);
@@ -713,7 +749,8 @@ impl Extraction {
 
     /// Second pass: one record per value of every node with a class, and the id of every predicate
     /// and datatype. The chunks are parsed on the rayon threads; they share the node table, which
-    /// is read-only, and grow the other tables only for what no thread has seen yet.
+    /// is read-only, and grow the other tables only for what no thread has seen yet. Once enough
+    /// lines show what share of them becomes a record, the record vector gets its size in one go.
     fn read_constraints(&mut self, reader: &mut (impl Read + Send)) -> io::Result<()> {
         let (undefined, blank) = (self.types.undefined, self.types.blank);
         let predicates = Mutex::new(&mut self.predicates);
@@ -721,6 +758,8 @@ impl Extraction {
         let typed = &self.typed;
         let records = &self.records;
         let (triples, malformed) = (AtomicU64::new(0), AtomicU64::new(0));
+        let (seen, sized) = (AtomicU64::new(self.seen), AtomicBool::new(self.sized));
+        let lines = self.lines;
         chunks(reader, CHUNK_BYTES)
             .par_bridge()
             .map_init(|| (Seen::new(), Seen::new()), |(predicate_ids, datatype_ids), chunk| {
@@ -737,11 +776,21 @@ impl Extraction {
                 triples.fetch_add(parsed, Ordering::Relaxed);
                 malformed.fetch_add(skipped, Ordering::Relaxed);
                 locked(records).extend_from_slice(&local);
+                if !sized.load(Ordering::Relaxed) {
+                    let read = seen.fetch_add(parsed + skipped, Ordering::Relaxed) + parsed + skipped;
+                    if read >= SIZING_LINES && !sized.swap(true, Ordering::Relaxed) {
+                        let mut records = locked(records);
+                        let room = room_for(records.len(), read, lines).saturating_sub(records.len());
+                        records.reserve_exact(room);
+                    }
+                }
                 io::Result::Ok(())
             })
             .try_for_each(|result| result)?;
         self.triples += triples.load(Ordering::Relaxed);
         self.malformed += malformed.load(Ordering::Relaxed);
+        self.seen = seen.load(Ordering::Relaxed);
+        self.sized = sized.load(Ordering::Relaxed);
         Ok(())
     }
 
@@ -750,8 +799,8 @@ impl Extraction {
         let mut records = std::mem::take(&mut self.records).into_inner().unwrap_or_else(|e| e.into_inner());
         records.par_sort_unstable();
 
-        // Sorted by node, the records of one node and property are next to each other: the number
-        // of distinct nodes with a value type is the support.
+        // Sorted by node and property, the records of one node and property are next to each other,
+        // and so are those of one value: a triple that occurs in several input files counts once.
         #[derive(Default)]
         struct Counted {
             /// Nodes with the property
@@ -762,6 +811,7 @@ impl Extraction {
             support: Vec<(u32, u64)>,
         }
         let mut counted: AHashMap<(u32, u32), Counted> = AHashMap::new();
+        let mut kinds: Vec<u32> = Vec::new();
         let mut i = 0;
         while i < records.len() {
             let first = records[i];
@@ -771,18 +821,28 @@ impl Extraction {
                 i += 1;
             }
             let group = &records[start..i];
-            let values = group.iter().filter(|record| record.is_value()).count();
+            kinds.clear();
+            let mut values = 0;
+            for (j, record) in group.iter().enumerate() {
+                if j > 0 && record.value == group[j - 1].value {
+                    continue; // the same value again
+                }
+                values += 1;
+                if record.value & HASHED == 0 {
+                    kinds.extend_from_slice(self.typed.classes_of(record.value as u32));
+                } else {
+                    kinds.push((record.value & TYPE_MASK) as u32);
+                }
+            }
+            // The support of a type is the number of nodes with a value of it, not that of values
+            kinds.sort_unstable();
+            kinds.dedup();
             for class in self.typed.classes_of(first.node) {
                 let counted = counted.entry((*class, first.prop)).or_default();
                 counted.nodes += 1;
                 counted.single += (values <= 1) as u64;
-                let mut j = 0;
-                while j < group.len() {
-                    let kind = group[j].value_type();
-                    while j < group.len() && group[j].value_type() == kind {
-                        j += 1;
-                    }
-                    bump(&mut counted.support, kind);
+                for kind in &kinds {
+                    bump(&mut counted.support, *kind);
                 }
             }
         }
@@ -874,6 +934,17 @@ fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Lines to have read before the record vector gets its size
+const SIZING_LINES: u64 = 4_000_000;
+
+/// How many records to make room for once `seen` lines have given `records` of them: their share
+/// of all lines, with a margin. Growing by doubling would end with up to twice the memory of the
+/// records unused.
+fn room_for(records: usize, seen: u64, lines: u64) -> usize {
+    let share = records as f64 / seen.max(1) as f64;
+    ((share * 1.02 + 0.001) * lines as f64) as usize
+}
+
 /// The ids a parsing thread has seen: the shared tables are asked only for the others
 type Seen = AHashMap<Box<[u8]>, u32>;
 
@@ -884,8 +955,8 @@ struct Scan<'a> {
     blank: u32,
 }
 
-/// Second pass over one chunk: a record per triple of a node with a class, and one more per further
-/// class of an object with several. Gives the number of triples and of skipped lines.
+/// Second pass over one chunk: a record per triple of a node with a class. Gives the number of
+/// triples and of skipped lines.
 fn scan_chunk(
     chunk: &[u8],
     scan: &Scan,
@@ -897,7 +968,7 @@ fn scan_chunk(
 ) -> (u64, u64) {
     let (mut triples, mut malformed) = (0, 0);
     for line in Lines::new(chunk) {
-        let Some((subject, predicate, object)) = parse_line(line) else {
+        let Some((subject, predicate, object, object_bytes)) = parse_line(line) else {
             malformed += !is_ignorable(line) as u64;
             continue;
         };
@@ -914,22 +985,22 @@ fn scan_chunk(
                 id
             }
         };
-        let mut push = |kind: u32, first: bool| {
-            out.push(Record { node, prop, kind: (kind << 1) | first as u32 })
-        };
-        match object {
-            Term::Datatype(datatype) => push(datatype_id(datatype, datatype_ids, types), true),
-            Term::Blank(_) => push(scan.blank, true),
-            Term::Iri(_) => match scan.typed.get(node_hash(object)) {
-                // The classes of the object are the value types; only the first record counts as a value
-                Some(object) => {
-                    for (i, class) in scan.typed.classes_of(object).iter().enumerate() {
-                        push(*class, i == 0);
-                    }
+        // The classes of an object with a class are the value types; a blank node is a value of
+        // its own kind whatever its classes are
+        let value = match object {
+            Term::Datatype(datatype) => {
+                Value::Hashed { kind: datatype_id(datatype, datatype_ids, types), hash: NODE_HASH_A.hash_one(object_bytes) }
+            }
+            Term::Blank(_) => Value::Hashed { kind: scan.blank, hash: NODE_HASH_A.hash_one(object_bytes) },
+            Term::Iri(_) => {
+                let hash = node_hash(object);
+                match scan.typed.get(hash) {
+                    Some(id) => Value::Node(id),
+                    None => Value::Hashed { kind: scan.undefined, hash: hash.0 },
                 }
-                None => push(scan.undefined, true),
-            },
-        }
+            }
+        };
+        out.push(Record::new(node, prop, value));
     }
     (triples, malformed)
 }
@@ -1277,6 +1348,31 @@ fn value_expression(kind: &ValueKind, pm: &crate::PrefixMap, shape_of: &AHashMap
     }
 }
 
+/// The value expression of all the value types of a property when one triple constraint can hold
+/// them: an OR of shape references, or of datatypes. A datatype list in brackets would be a set of
+/// allowed values to pyshex. None when the types are not all of one kind, or a class occurs next
+/// to a node without one or to a blank node: those need a group of alternatives on one predicate,
+/// which pyshex matches by trying every split of the values and never finishes on a node with
+/// thousands.
+fn shared_expression(types: &[ValueType], pm: &crate::PrefixMap, shape_of: &AHashMap<&str, &str>) -> Option<String> {
+    let is_datatype = |kind: &ValueKind| matches!(kind, ValueKind::Datatype(_));
+    let is_class = |kind: &ValueKind| matches!(kind, ValueKind::Class(_));
+    if !(types.iter().all(|t| is_datatype(&t.kind)) || types.iter().all(|t| is_class(&t.kind))) {
+        return None;
+    }
+    let alternatives = types
+        .iter()
+        .map(|t| -> Option<String> {
+            match &t.kind {
+                ValueKind::Datatype(datatype) => Some(iri(pm, datatype)),
+                ValueKind::Class(class) => Some(format!("@{}", iri(pm, shape_of.get(class.as_str())?))),
+                _ => unreachable!("only datatypes or only classes"),
+            }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(format!("( {} )", alternatives.join(" OR ")))
+}
+
 fn write_shex(out: &mut impl Write, shapes: &Shapes, rule: MaxCountRule, note: &str) -> io::Result<()> {
     let prefixes = collect_prefixes(shapes, &["rdf"]);
     let pm = crate::PrefixMap::new(&prefixes, None);
@@ -1300,6 +1396,8 @@ fn write_shex(out: &mut impl Write, shapes: &Shapes, rule: MaxCountRule, note: &
                 format!("rdf:type [ {} ]", iri(&pm, &shape.class))
             } else if prop.types.len() == 1 {
                 format!("{path} {}", value_expression(&prop.types[0].kind, &pm, &shape_of))
+            } else if let Some(expression) = shared_expression(&prop.types, &pm, &shape_of) {
+                format!("{path} {expression}")
             } else {
                 let alternatives: Vec<String> = prop
                     .types
@@ -1426,7 +1524,7 @@ mod tests {
             .collect()
     }
 
-    /// A parsed line as text
+    /// A parsed line as text, with the bytes of its object in brackets
     fn show(line: &str) -> String {
         let term = |term: Term| match term {
             Term::Iri(iri) => text(iri),
@@ -1436,8 +1534,8 @@ mod tests {
             Term::Datatype(Datatype::Plain) => "xsd:string".to_string(),
         };
         match parse_line(line.as_bytes()) {
-            Some((subject, predicate, object)) => {
-                format!("({} {} {})", term(subject), text(predicate), term(object))
+            Some((subject, predicate, object, bytes)) => {
+                format!("({} {} {})[{}]", term(subject), text(predicate), term(object), text(bytes))
             }
             None => "None".to_string(),
         }
@@ -1445,19 +1543,22 @@ mod tests {
 
     #[test]
     fn lines() {
-        assert_eq!(show("<http://ex.org/a> <http://ex.org/p> <http://ex.org/b> ."), "(http://ex.org/a http://ex.org/p http://ex.org/b)");
-        assert_eq!(show("_:a <http://ex.org/p> _:b ."), "(_:a http://ex.org/p _:b)");
+        assert_eq!(show("<http://ex.org/a> <http://ex.org/p> <http://ex.org/b> ."), "(http://ex.org/a http://ex.org/p http://ex.org/b)[<http://ex.org/b>]");
+        assert_eq!(show("_:a <http://ex.org/p> _:b ."), "(_:a http://ex.org/p _:b)[_:b]");
         assert_eq!(
             show(r#"<http://ex.org/a> <http://ex.org/p> "30"^^<http://www.w3.org/2001/XMLSchema#integer> ."#),
-            "(http://ex.org/a http://ex.org/p http://www.w3.org/2001/XMLSchema#integer)"
+            "(http://ex.org/a http://ex.org/p http://www.w3.org/2001/XMLSchema#integer)[\"30\"^^<http://www.w3.org/2001/XMLSchema#integer>]"
         );
-        assert!(show(r#"<http://ex.org/a> <http://ex.org/p> "Bob"@en ."#).ends_with(" rdf:langString)"));
-        assert!(show(r#"<http://ex.org/a> <http://ex.org/p> "Alice" ."#).ends_with(" xsd:string)"));
+        assert_eq!(show(r#"<http://ex.org/a> <http://ex.org/p> "Bob"@en ."#), "(http://ex.org/a http://ex.org/p rdf:langString)[\"Bob\"@en]");
+        assert_eq!(show(r#"<http://ex.org/a> <http://ex.org/p> "Alice" ."#), "(http://ex.org/a http://ex.org/p xsd:string)[\"Alice\"]");
         // Quotes and backslashes inside a literal
-        assert!(show(r#"<http://ex.org/a> <http://ex.org/p> "say \"hi\"" ."#).ends_with(" xsd:string)"));
-        assert!(show(r#"<http://ex.org/a> <http://ex.org/p> "C:\\" ."#).ends_with(" xsd:string)"));
+        assert_eq!(show(r#"<http://ex.org/a> <http://ex.org/p> "say \"hi\"" ."#), r#"(http://ex.org/a http://ex.org/p xsd:string)["say \"hi\""]"#);
+        assert_eq!(show(r#"<http://ex.org/a> <http://ex.org/p> "C:\\" ."#), r#"(http://ex.org/a http://ex.org/p xsd:string)["C:\\"]"#);
         assert!(show("\t <http://ex.org/a> <http://ex.org/p> <http://ex.org/b> .\r\n").starts_with("(http://ex.org/a"));
-        assert!(show("<http://ex.org/a> <http://ex.org/p> <http://ex.org/b> . # comment").starts_with("(http://ex.org/a"));
+        assert_eq!(
+            show("<http://ex.org/a> <http://ex.org/p> <http://ex.org/b> . # comment"),
+            "(http://ex.org/a http://ex.org/p http://ex.org/b)[<http://ex.org/b>]"
+        );
         for line in ["", "# a comment", "this is not RDF", r#"<http://ex.org/a> <http://ex.org/p> "unterminated ."#, "<http://ex.org/a> <http://ex.org/p> 5 .", r#"<http://ex.org/a> "a literal predicate" <http://ex.org/b> ."#, r#"<http://ex.org/a> <http://ex.org/p> <http://ex.org/b> ; <http://ex.org/q> <http://ex.org/c> ."#] {
             assert_eq!(show(line), "None", "{line}");
         }
@@ -1516,32 +1617,68 @@ mod tests {
 
     #[test]
     fn a_value_counts_once_whatever_the_classes_of_its_object() {
+        // o1 has one class and o2 three; each occurs twice, as in two input files
         let shapes = shapes_of(&format!(
-            r#"<http://ex.org/g> <{TYPE}> <http://ex.org/Genome> .
-<http://ex.org/s> <{TYPE}> <http://ex.org/Sample> .
-<http://ex.org/s> <{TYPE}> <http://ex.org/Data_sample> .
-<http://ex.org/g> <http://ex.org/sample> <http://ex.org/s> ."#
+            r#"<http://ex.org/d> <{TYPE}> <http://ex.org/Dataset> .
+<http://ex.org/d> <http://ex.org/part> <http://ex.org/o1> .
+<http://ex.org/d> <http://ex.org/part> <http://ex.org/o2> .
+<http://ex.org/o1> <{TYPE}> <http://ex.org/A> .
+<http://ex.org/o2> <{TYPE}> <http://ex.org/B> .
+<http://ex.org/o2> <{TYPE}> <http://ex.org/A> .
+<http://ex.org/o2> <{TYPE}> <http://ex.org/C> .
+<http://ex.org/d> <http://ex.org/part> <http://ex.org/o1> .
+<http://ex.org/d> <http://ex.org/part> <http://ex.org/o2> ."#
         ));
-        let sample = prop(&shapes, "http://ex.org/Genome", "http://ex.org/sample");
-        assert_eq!(supports(sample), [(class("http://ex.org/Data_sample"), 1), (class("http://ex.org/Sample"), 1)]);
-        assert_eq!((sample.nodes, sample.single), (1, 1));
-        assert!(sample.min_count(1) && sample.max_count(MaxCountRule::All));
+        let part = prop(&shapes, "http://ex.org/Dataset", "http://ex.org/part");
+        assert_eq!(
+            supports(part),
+            [(class("http://ex.org/A"), 1), (class("http://ex.org/B"), 1), (class("http://ex.org/C"), 1)]
+        );
+        assert_eq!((part.nodes, part.single), (1, 0));
     }
 
     #[test]
-    fn a_repeated_triple_is_one_more_value_but_not_one_more_node() {
+    fn a_triple_that_occurs_again_is_the_same_value() {
         let shapes = shapes_of(&format!(
             r#"<http://ex.org/a> <{TYPE}> <{PERSON}> .
 <http://ex.org/a> <http://ex.org/name> "A" .
 <http://ex.org/a> <http://ex.org/name> "A" .
+<http://ex.org/a> <http://ex.org/age> "1" .
+<http://ex.org/a> <http://ex.org/age> "2" .
 <http://ex.org/a> <{TYPE}> <{PERSON}> ."#
         ));
         assert_eq!(shapes.shapes[0].instances, 1);
         let name = prop(&shapes, PERSON, "http://ex.org/name");
         assert_eq!(supports(name), [(datatype(STRING), 1)]);
-        assert_eq!((name.nodes, name.single), (1, 0));
-        assert!(name.min_count(1));
-        assert!(!name.max_count(MaxCountRule::All));
+        assert_eq!((name.nodes, name.single), (1, 1));
+        assert!(name.min_count(1) && name.max_count(MaxCountRule::All));
+        let age = prop(&shapes, PERSON, "http://ex.org/age");
+        assert_eq!((age.nodes, age.single), (1, 0)); // two literals with one datatype are two values
+        assert!(!age.max_count(MaxCountRule::All));
+    }
+
+    #[test]
+    fn values_are_told_apart_by_their_bytes() {
+        let shapes = shapes_of(&format!(
+            r#"<http://ex.org/a> <{TYPE}> <{PERSON}> .
+<http://ex.org/a> <http://ex.org/name> "A" .
+<http://ex.org/a> <http://ex.org/name> "A"@en .
+<http://ex.org/a> <http://ex.org/name> "A"^^<{STRING}> .
+<http://ex.org/a> <http://ex.org/name> "A"^^<{STRING}> .
+<http://ex.org/a> <http://ex.org/doc> <http://ex.org/x> .
+<http://ex.org/a> <http://ex.org/doc> <http://ex.org/x> .
+<http://ex.org/a> <http://ex.org/doc> <http://ex.org/y> .
+_:b <{TYPE}> <{PERSON}> .
+<http://ex.org/a> <http://ex.org/doc> _:b .
+<http://ex.org/a> <http://ex.org/doc> _:b ."#
+        ));
+        let name = prop(&shapes, PERSON, "http://ex.org/name");
+        assert_eq!(supports(name), [(datatype("http://www.w3.org/1999/02/22-rdf-syntax-ns#langString"), 1), (datatype(STRING), 1)]);
+        assert_eq!((name.nodes, name.single), (1, 0)); // "A", "A"@en and "A"^^xsd:string are three values
+        let doc = prop(&shapes, PERSON, "http://ex.org/doc");
+        // One node: every type of its values has the support 1
+        assert_eq!(supports(doc), [(ValueKind::Undefined, 1), (ValueKind::Blank, 1)]);
+        assert_eq!((doc.nodes, doc.single), (1, 0)); // x, y and _:b are three values
     }
 
     #[test]
@@ -1676,7 +1813,7 @@ PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 "#
         ));
         assert!(shex.contains(
-            r#"    ( exorg:name rdf:langString | exorg:name xsd:string ) ? ;    # 3 of 3 nodes (100.0%); values rdf:langString (1), xsd:string (2)
+            r#"    exorg:name ( rdf:langString OR xsd:string ) ? ;    # 3 of 3 nodes (100.0%); values rdf:langString (1), xsd:string (2)
 "#
         ));
         assert!(shex.contains(
@@ -1684,6 +1821,27 @@ PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 "#
         ));
         assert!(shex.contains(r#"    exorg:age xsd:integer ? ;    # 1 of 3 nodes (33.3%)"#));
+    }
+
+    #[test]
+    fn several_classes_of_one_property_are_an_or_of_shape_references() {
+        let shapes = shapes_of(&format!(
+            r#"<http://ex.org/d> <{TYPE}> <http://ex.org/Dataset> .
+<http://ex.org/d> <http://ex.org/part> <http://ex.org/o1> .
+<http://ex.org/d> <http://ex.org/part> <http://ex.org/o2> .
+<http://ex.org/o1> <{TYPE}> <http://ex.org/A> .
+<http://ex.org/o2> <{TYPE}> <http://ex.org/B> .
+<http://ex.org/d> <http://ex.org/doc> <http://ex.org/o1> .
+<http://ex.org/d> <http://ex.org/doc> <http://ex.org/x> ."#
+        ));
+        let mut out = Vec::new();
+        write_shex(&mut out, &shapes, MaxCountRule::All, "").unwrap();
+        let shex = String::from_utf8(out).unwrap();
+        assert!(shex.contains(
+            "    exorg:part ( @<http://shaclshapes.org/AShape> OR @<http://shaclshapes.org/BShape> ) + ;"
+        ));
+        // A class next to a node without one is a group of alternatives
+        assert!(shex.contains("    ( exorg:doc IRI@<http://shaclshapes.org/AShape> | exorg:doc IRI ) + ;"));
     }
 
     #[test]
@@ -1760,23 +1918,33 @@ PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
     }
 
     #[test]
-    fn a_value_type_counts_once_whether_its_records_are_marked_or_not() {
-        // o1 has one class, so its record is the marked one; o2 has three, and A unmarked there
-        let shapes = shapes_of(&format!(
-            r#"<http://ex.org/d> <{TYPE}> <http://ex.org/Dataset> .
-<http://ex.org/d> <http://ex.org/part> <http://ex.org/o1> .
-<http://ex.org/d> <http://ex.org/part> <http://ex.org/o2> .
-<http://ex.org/o1> <{TYPE}> <http://ex.org/A> .
-<http://ex.org/o2> <{TYPE}> <http://ex.org/B> .
-<http://ex.org/o2> <{TYPE}> <http://ex.org/A> .
-<http://ex.org/o2> <{TYPE}> <http://ex.org/C> ."#
-        ));
-        let part = prop(&shapes, "http://ex.org/Dataset", "http://ex.org/part");
-        assert_eq!(
-            supports(part),
-            [(class("http://ex.org/A"), 1), (class("http://ex.org/B"), 1), (class("http://ex.org/C"), 1)]
-        );
-        assert_eq!((part.nodes, part.single), (1, 0));
+    fn files_that_repeat_triples() {
+        // The second file repeats a triple of the first and adds one
+        let first = format!("<http://ex.org/a> <{TYPE}> <{PERSON}> .\n<http://ex.org/a> <http://ex.org/name> \"A\" .\n");
+        let second = format!("<http://ex.org/a> <http://ex.org/name> \"A\" .\n<http://ex.org/a> <http://ex.org/knows> <http://ex.org/b> .\n");
+        let mut extraction = Extraction::new(TYPE.as_bytes());
+        for file in [&first, &second] {
+            extraction.read_types(&mut Cursor::new(file.as_bytes())).unwrap();
+        }
+        for file in [&first, &second] {
+            extraction.read_constraints(&mut Cursor::new(file.as_bytes())).unwrap();
+        }
+        let shapes = extraction.finish(SHAPES);
+        assert_eq!(shapes.triples, 4);
+        assert_eq!(shapes.records, 4);
+        let name = prop(&shapes, PERSON, "http://ex.org/name");
+        assert_eq!((name.nodes, name.single), (1, 1));
+        assert_eq!(supports(name), [(datatype(STRING), 1)]);
+    }
+
+    #[test]
+    fn the_record_vector_is_sized_from_the_first_lines() {
+        // The share of all lines, with a margin of a few percent
+        let room = room_for(996_000, 1_000_000, 40_000_000);
+        assert!((40_676_000..=40_677_000).contains(&room), "{room}");
+        let room = room_for(2_000_000, 4_000_000, 10_000_000);
+        assert!((5_109_900..=5_110_100).contains(&room), "{room}");
+        assert!(room_for(0, 4_000_000, 10_000_000) < 10_100);
     }
 
     #[test]

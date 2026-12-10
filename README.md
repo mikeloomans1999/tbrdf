@@ -55,12 +55,13 @@ tbrdf convert --input data.nt --output data.ttl
 Extract SHACL shapes and a ShEx schema from RDF N-Triples files, plain or gzipped. Every class gets a
 shape with the properties of its nodes, the datatype or class of their values, and how many nodes of
 the class have each. It is a port of the exact extraction of [QSE](https://github.com/dkw-aau/qse):
-40 million triples take 17 seconds and 1.3 GB of memory, where QSE needs three to five minutes
+40 million triples take 19 seconds and 1.2 GB of memory, where QSE needs three to five minutes
 and 13 to 26 GB depending on its heap setting.
 ```bash
-tbrdf extract-shapes --input catalogue.nt.gz --output-dir shapes/ --prune 0.1:100
+tbrdf extract-shapes --input catalogue/*.nt.gz --output-dir shapes/ --prune 0.1:100
 ```
-The input files are read twice and never held in memory. The output directory gets
+The input files are read twice and never held in memory, and together they form one graph: a
+triple that occurs in several of them counts once. The output directory gets
 `<name>_shapes.ttl`, `<name>_shapes.shex` and `<name>_classFrequency.csv`, where `<name>` is the
 first input file without `.nt` and `.gz`; `--prune CONFIDENCE:SUPPORT` adds the same shapes without
 the value types below both thresholds. `--format shacl` or `--format shex` writes one format.
