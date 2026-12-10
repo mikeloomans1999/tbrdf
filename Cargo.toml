@@ -11,6 +11,7 @@ clap = { version = "4.4", features = ["derive"] }
 flate2 = { version = "1.0", features = ["zlib-ng"] }
 fast-float = "0.2"
 ahash = { version = "0.8", features = ["serde"] }
+memchr = "2.7"
 mimalloc = "0.1"
 rio_turtle = "0.8"
 rio_xml = "0.8"

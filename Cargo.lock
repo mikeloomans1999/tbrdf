@@ -538,6 +538,7 @@ dependencies = [
  "csv",
  "fast-float",
  "flate2",
+ "memchr",
  "mimalloc",
  "num_cpus",
  "rayon",

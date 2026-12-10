@@ -9,6 +9,7 @@
 - **Parallel processing**: Powered by Rayon for efficient multi-core utilization.
 - **Format support**: Generates Turtle (.ttl) and N-Triples (.nt) outputs.
 - **Flexible mapping**: Supports both specialized genomic formats and generic TSV-to-RDF mapping via JSON configurations.
+- **Shape extraction**: SHACL shapes and ShEx schemas with support and confidence per value type, from N-Triples.
 
 ## Performance Note
 
@@ -49,6 +50,24 @@ Convert between RDF formats (e.g., NTriples to Turtle).
 ```bash
 tbrdf convert --input data.nt --output data.ttl
 ```
+
+### 5. Shape Extraction
+Extract SHACL shapes and a ShEx schema from RDF N-Triples files, plain or gzipped. Every class gets a
+shape with the properties of its nodes, the datatype or class of their values, and how many nodes of
+the class have each. It is a port of the exact extraction of [QSE](https://github.com/dkw-aau/qse):
+40 million triples take 17 seconds and 1.3 GB of memory, where QSE needs three to five minutes
+and 13 to 26 GB depending on its heap setting.
+```bash
+tbrdf extract-shapes --input catalogue.nt.gz --output-dir shapes/ --prune 0.1:100
+```
+The input files are read twice and never held in memory. The output directory gets
+`<name>_shapes.ttl`, `<name>_shapes.shex` and `<name>_classFrequency.csv`, where `<name>` is the
+first input file without `.nt` and `.gz`; `--prune CONFIDENCE:SUPPORT` adds the same shapes without
+the value types below both thresholds. `--format shacl` or `--format shex` writes one format.
+
+In the shapes, a property is required (`sh:minCount 1`) where every node of the class has it, and
+single-valued (`sh:maxCount 1`) where every node has at most one value. `--max-count-rule any`
+switches the latter to QSE's rule, where one node with a single value is enough.
 
 ## Mapping Configuration (JSON)
 
