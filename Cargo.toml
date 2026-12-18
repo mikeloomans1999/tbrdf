@@ -17,7 +17,6 @@ rio_turtle = "0.8"
 rio_xml = "0.8"
 rio_api = "0.8"
 crossbeam-channel = "0.5"
-num_cpus = "1.15"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 # JSON-LD might need another crate if required, skipping for a moment

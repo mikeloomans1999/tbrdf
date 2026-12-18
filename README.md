@@ -25,6 +25,16 @@ cargo build --release
 
 The binary will be available at `target/release/tbrdf`.
 
+## Layout
+
+- `src/main.rs`: the command line.
+- `src/io.rs`: opening (gzipped) files.
+- `src/rdf/`: RDF terms, parsing, prefixes and formatting.
+- `src/convert/`: conversion between RDF formats.
+- `src/mapping/`: the JSON mapping configuration and the generic table mapper.
+- `src/abundance/`: gene and genome abundances, mapping rates, and `all`.
+- `src/shapes/`: SHACL and ShEx shape extraction.
+
 ## Usage
 
 ### 1. Gene Abundances
