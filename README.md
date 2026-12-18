@@ -70,6 +70,16 @@ In the shapes, a property is required (`sh:minCount 1`) where every node of the 
 single-valued (`sh:maxCount 1`) where every node has at most one value. `--max-count-rule any`
 switches the latter to QSE's rule, where one node with a single value is enough.
 
+## Acknowledgements
+
+`extract-shapes` implements the exact shape extraction of QSE (Quality Shapes Extraction), with its support and
+confidence per value type and its pruning. Please cite the QSE paper when you use it:
+
+> Kashif Rabbani, Matteo Lissandrini and Katja Hose. Extraction of Validating Shapes from Very Large Knowledge
+> Graphs. *Proceedings of the VLDB Endowment* 16(5):1023-1032, 2023.
+> [doi:10.14778/3579075.3579078](https://doi.org/10.14778/3579075.3579078) ·
+> code: [github.com/dkw-aau/qse](https://github.com/dkw-aau/qse) (MIT licence)
+
 ## Mapping Configuration (JSON)
 
 For the `generic` command, you can specify how columns map to RDF subjects, predicates, and objects.

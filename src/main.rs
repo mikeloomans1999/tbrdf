@@ -53,10 +53,11 @@ const DEFAULT_PREFIXES: &[(&str, &str)] = &[
 // -----------------------------------------------------------------------------
 
 #[derive(Parser)]
-#[command(name = "tbrdf")]
+#[command(name = "tbrdf", version)]
 #[command(about = "High-performance Read Mapping to RDF/TTL Converter", long_about = None)]
 struct Cli {
-    /// Maximum RAM to use in Gigabytes (approximate)
+    /// Maximum RAM to use in Gigabytes (approximate); extract-shapes keeps to it and sorts value
+    /// records that do not fit into runs on disk
     #[arg(long, global = true, default_value_t = 4.0)]
     ram_gb: f64,
 
@@ -146,9 +147,9 @@ enum Commands {
         #[arg(short, long)]
         template: Option<String>,
     },
-    /// Extract SHACL shapes and a ShEx schema from RDF N-Triples files
+    /// Extract SHACL shapes and a ShEx schema from RDF N-Triples or N-Quads files
     ExtractShapes {
-        /// Input N-Triples file(s), plain or gzipped
+        /// Input N-Triples or N-Quads file(s), plain or gzipped; a graph label is dropped
         #[arg(short, long, num_args = 1.., required = true)]
         input: Vec<String>,
         /// Directory for the output files
@@ -163,7 +164,8 @@ enum Commands {
         /// Also write pruned shapes that keep value types with a confidence above CONFIDENCE:SUPPORT
         #[arg(long, value_parser = parse_prune)]
         prune: Option<(f64, u64)>,
-        /// Where to emit sh:maxCount 1: all (every node of the class has at most one value) or any (QSE's rule)
+        /// Where to emit sh:maxCount 1, a `?` in ShEx: all = where every node of the class has at most
+        /// one value, any = where one node of the class has at most one value (QSE's rule)
         #[arg(long, default_value = "all")]
         max_count_rule: String,
         /// Predicate that gives a node its class
@@ -172,6 +174,10 @@ enum Commands {
         /// Namespace of the shape IRIs
         #[arg(long, default_value = "http://shaclshapes.org/")]
         shape_namespace: String,
+        /// Where the value records go when they exceed the RAM budget (--ram-gb): sorted runs that
+        /// are merged at the end and removed (default: the output directory)
+        #[arg(long)]
+        scratch_dir: Option<String>,
     },
 }
 
@@ -2698,11 +2704,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_count_rule,
             type_predicate,
             shape_namespace,
+            scratch_dir,
         } => {
             shapes::extract_shapes(&shapes::ExtractOptions {
                 inputs: input.clone(),
                 output_dir: output_dir.clone(),
                 name: name.clone(),
+                ram_gb: cli.ram_gb,
+                scratch_dir: scratch_dir.clone(),
                 format: format.clone(),
                 prune: *prune,
                 max_count_rule: max_count_rule.clone(),

@@ -12,18 +12,26 @@
 // is kept) plus one class id, and the second pass appends fixed 16-byte records that are sorted
 // and counted in one scan. The records of one value end up next to each other, so a triple that
 // occurs in several input files counts once, as in the graph that they form together.
+//
+// Every file is read twice, by several readers at once: the first pass collects the classes, the
+// second the records. A run keeps within the RAM given with --ram-gb: records that do not fit
+// beside the table of the nodes with a class are sorted into runs on disk and merged for the
+// count, so that an input of any size takes the same memory, apart from that table.
 
 use ahash::{AHashMap, RandomState};
+use crossbeam_channel::{bounded, SendTimeoutError, Sender};
 use flate2::read::GzDecoder;
 use memchr::{memchr, memchr_iter, memrchr};
 use rayon::prelude::*;
+use std::cmp::Reverse;
 use std::collections::hash_map;
+use std::collections::BinaryHeap;
 use std::fs::File;
-use std::io::{self, Read, Write};
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
-use std::time::Instant;
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, TryLockError};
+use std::time::{Duration, Instant};
 
 use crate::open_writer;
 
@@ -66,13 +74,36 @@ const HASHED: u64 = 1 << 63;
 /// or "blank node"
 const TYPE_BITS: u32 = 20;
 const TYPE_MASK: u64 = (1 << TYPE_BITS) - 1;
+/// The version of this crate, named in the output
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Bytes of a record in a run on disk
+const RECORD_BYTES: usize = 16;
+/// Bytes written to a run at a time, and the most that are read from one at a time
+const RUN_BUFFER: usize = 4 << 20;
+/// Bytes that the buffers of all the runs take together while they are merged
+const MERGE_BYTES: usize = 64 << 20;
+/// Records that stay in memory whatever --ram-gb says, for when the table of the nodes with a
+/// class fills the RAM given on its own: 256 MiB worth, as very little makes for very many runs
+const MIN_RECORD_BUDGET: usize = 1 << 24;
+/// What the vector of the second pass holds at least once it has its size, within the budget:
+/// 1 GiB worth
+const MIN_VECTOR_RECORDS: usize = 1 << 26;
+/// Runs merged at once while the records on disk are counted. More runs than that are merged in
+/// rounds, as a process may have a limit on the files it has open
+const MAX_OPEN_RUNS: usize = 256;
 
 // ----- // OPTIONS // -----
 
 pub struct ExtractOptions {
-    /// N-Triples files, plain or gzipped; every file is read twice
+    /// N-Triples or N-Quads files, plain or gzipped; a graph label is dropped, and every file is
+    /// read twice
     pub inputs: Vec<String>,
     pub output_dir: String,
+    /// GiB of RAM for the whole run; value records that do not fit beside the table of the nodes
+    /// with a class go into runs on disk
+    pub ram_gb: f64,
+    /// Where the runs go; the output directory when None
+    pub scratch_dir: Option<String>,
     /// Base name of the output files; the name of the first input file by default
     pub name: Option<String>,
     /// shacl, shex or both
@@ -147,38 +178,70 @@ pub fn extract_shapes(opts: &ExtractOptions) -> io::Result<()> {
 
     let mut extraction = Extraction::new(opts.type_predicate.trim_matches(['<', '>']).as_bytes());
     let phase = Instant::now();
-    for input in &opts.inputs {
-        extraction.read_types(&mut open_blocks(input)?)?;
-        if opts.verbose {
-            println!("Classes of {input} read after {:.1} s", phase.elapsed().as_secs_f64());
-        }
-    }
+    let threads = rayon::current_num_threads().max(1);
+    let type_predicate = opts.type_predicate.trim_matches(['<', '>']).to_string();
     if opts.verbose {
-        println!("{} nodes with a class in {} classes", extraction.typed.len(), extraction.typed.classes());
+        println!("tbrdf {VERSION}");
     }
-
-    for input in &opts.inputs {
-        extraction.read_constraints(&mut open_blocks(input)?)?;
+    // Every thread reads in the first pass, whose blocks are only scanned; in the second, where
+    // they are parsed, half read and half parse
+    let mut scratch = Scratch { given: opts.scratch_dir.as_deref(), output_dir: &opts.output_dir, name: &name, ram_gb: opts.ram_gb, taken: 0 };
+    let read = (|| {
+        extraction.read_types(&opts.inputs, threads, &open_blocks)?;
         if opts.verbose {
-            println!("Values of {input} read after {:.1} s", phase.elapsed().as_secs_f64());
+            println!("{} nodes with a class in {} classes", extraction.typed.len(), extraction.typed.classes());
         }
+        if extraction.typed.len() == 0 {
+            println!("Note: no triple gives a node a class with <{type_predicate}>; there is nothing to build shapes from.");
+        }
+        let taken = extraction.memory_taken();
+        scratch.taken = taken;
+        let budget = extraction.budget_records(opts.ram_gb);
+        locked(&mut extraction.records).set_budget(budget);
+        if opts.verbose {
+            println!(
+                "The nodes with a class take {:.2} GB of RAM; up to {} value records ({:.2} GB) stay in memory within the {} GB of --ram-gb",
+                taken as f64 / f64::from(1u32 << 30),
+                budget,
+                (budget * RECORD_BYTES) as f64 / f64::from(1u32 << 30),
+                opts.ram_gb
+            );
+        }
+        extraction.read_constraints(&opts.inputs, (threads / 2).max(1), &open_blocks, &scratch)
+    })();
+    if read.is_err() {
+        extraction.discard_runs();
     }
+    read?;
     if extraction.malformed > 0 {
-        println!("Warning: {} lines are not N-Triples and were skipped", extraction.malformed);
+        println!("Warning: {} lines are not N-Triples or N-Quads and were skipped", extraction.malformed);
+    }
+    if extraction.quads > 0 {
+        println!("Note: {} lines carried a graph label, which was dropped", extraction.quads);
+    }
+    if extraction.malformed > extraction.triples {
+        // An input in another format would give an empty schema and a success
+        return Err(invalid(
+            format!("{} lines were skipped and only {} read: the input is not N-Triples or N-Quads, so nothing is written", extraction.malformed, extraction.triples).as_str(),
+        ));
     }
     let predicates = extraction.predicates.len();
-    let shapes = extraction.finish(&opts.shape_namespace);
+    let runs = locked(&extraction.records).runs.len();
+    let shapes = extraction.finish(&opts.shape_namespace)?;
     if opts.verbose {
         println!(
-            "{} triples, {} predicates, {} value records; {} shapes built after {:.1} s",
+            "{} triples, {} predicates, {} value records, {} of them distinct; {} shapes built after {:.1} s",
             shapes.triples,
             predicates,
             shapes.records,
+            shapes.distinct,
             shapes.shapes.len(),
             phase.elapsed().as_secs_f64()
         );
+        if runs > 0 {
+            println!("{runs} runs of value records were sorted on disk and merged");
+        }
     }
-
     std::fs::create_dir_all(&opts.output_dir)?;
     let out_dir = Path::new(&opts.output_dir);
     let path = |file: String| out_dir.join(file);
@@ -255,22 +318,38 @@ enum Datatype<'a> {
     Plain,
 }
 
-/// Splits an N-Triples line into subject, predicate, object and the bytes of the object, which
-/// identify a literal; empty, comment and malformed lines give None
+/// Splits an N-Triples line, or an N-Quads line whose graph label is dropped, into subject,
+/// predicate, object and the bytes of the object, which identify a literal; empty, comment and
+/// malformed lines give None
 fn parse_line(line: &[u8]) -> Option<(Term<'_>, &[u8], Term<'_>, &[u8])> {
+    let (subject, predicate, object, object_bytes, _) = parse_quad(line)?;
+    Some((subject, predicate, object, object_bytes))
+}
+
+/// `parse_line`, and whether the line had a graph label
+fn parse_quad(line: &[u8]) -> Option<(Term<'_>, &[u8], Term<'_>, &[u8], bool)> {
     let line = skip_blank(line);
     let (subject, rest) = parse_term(line)?;
     let (predicate, rest) = parse_iri(skip_blank(rest))?;
     let start = skip_blank(rest);
     let (object, rest) = parse_term(start)?;
-    // Anything after the object but the final dot or a comment belongs to another format
+    let end = line.len() - rest.len();
+    let object_bytes = &line[end - (start.len() - rest.len())..end];
+    // What follows the object is the final dot or a comment, in N-Quads after a graph label;
+    // anything else belongs to another format
     let tail = skip_blank(rest);
+    let after_graph = if tail.first() == Some(&b'<') || tail.starts_with(b"_:") {
+        let (_, rest) = parse_term(tail)?;
+        rest
+    } else {
+        tail
+    };
+    let labelled = after_graph.len() != tail.len();
+    let tail = skip_blank(after_graph);
     if !(tail.is_empty() || tail[0] == b'.' || tail[0] == b'#') {
         return None;
     }
-    let end = line.len() - rest.len();
-    let object_bytes = &line[end - (start.len() - rest.len())..end];
-    Some((subject, predicate, object, object_bytes))
+    Some((subject, predicate, object, object_bytes, labelled))
 }
 
 fn skip_blank(bytes: &[u8]) -> &[u8] {
@@ -538,6 +617,13 @@ impl TypedNodes {
         self.classes.len()
     }
 
+    /// Bytes of the table, about: its slots with their control bytes, and the class of every node
+    fn table_bytes(&self) -> usize {
+        // A slot holds a 128-bit key and a 32-bit id in 24 bytes, one byte in eight is control, and
+        // a node with several classes has a list of them besides
+        self.index.capacity() * 8 / 7 * 25 + self.classes.len() * 4 + self.many.len() * 64
+    }
+
     fn classes(&self) -> usize {
         self.class_nodes.iter().filter(|nodes| **nodes > 0).count()
     }
@@ -641,6 +727,20 @@ impl Record {
         };
         Record { node, prop, value }
     }
+
+    fn write_to(&self, out: &mut impl Write) -> io::Result<()> {
+        out.write_all(&self.node.to_le_bytes())?;
+        out.write_all(&self.prop.to_le_bytes())?;
+        out.write_all(&self.value.to_le_bytes())
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Record {
+        Record {
+            node: u32::from_le_bytes(bytes[0..4].try_into().expect("four bytes")),
+            prop: u32::from_le_bytes(bytes[4..8].try_into().expect("four bytes")),
+            value: u64::from_le_bytes(bytes[8..16].try_into().expect("eight bytes")),
+        }
+    }
 }
 
 /// What a record knows of its value
@@ -696,14 +796,16 @@ struct Extraction {
     predicates: Interner,
     types: Types,
     typed: TypedNodes,
-    records: Mutex<Vec<Record>>,
+    records: Mutex<RecordSink>,
     /// Lines of all inputs: no more records than that
     lines: u64,
-    /// Lines read in the second pass so far, and whether the record vector has its size
-    seen: u64,
-    sized: bool,
+    /// When the vector of records gets its size
+    sizing: Sizing,
     triples: u64,
+    /// Lines that are not N-Triples or N-Quads
     malformed: u64,
+    /// Lines with a graph label, which was dropped
+    quads: u64,
 }
 
 impl Extraction {
@@ -713,142 +815,175 @@ impl Extraction {
             predicates: Interner::new(),
             types: Types::new(),
             typed: TypedNodes::new(),
-            records: Mutex::new(Vec::new()),
+            records: Mutex::new(RecordSink::default()),
             lines: 0,
-            seen: 0,
-            sized: false,
+            sizing: Sizing::new(),
             triples: 0,
             malformed: 0,
+            quads: 0,
         }
+    }
+
+    /// The records that fit in `ram_gb` GiB once the nodes with a class have their table and the
+    /// blocks their buffers
+    fn budget_records(&self, ram_gb: f64) -> usize {
+        budget_from((ram_gb * f64::from(1u32 << 30)) as usize, self.memory_taken())
+    }
+
+    /// The memory in use after the first pass: what the process has in RAM, or the table of the
+    /// nodes with a class estimated, whichever is more
+    fn memory_taken(&self) -> usize {
+        resident_bytes().max(self.typed.table_bytes())
     }
 
     /// First pass: the classes of every node and the number of lines. Only the lines whose
     /// predicate is the type predicate are parsed; the others are told by what follows their
-    /// subject.
-    fn read_types(&mut self, reader: &mut impl Read) -> io::Result<()> {
+    /// subject. The blocks are scanned on the rayon threads, which share the table of classes.
+    fn read_types(&mut self, inputs: &[String], readers: usize, open: &Opener<'_>) -> io::Result<()> {
         let type_predicate = format!("<{}>", String::from_utf8_lossy(&self.type_predicate)).into_bytes();
-        let mut blocks = Blocks::new(reader, CHUNK_BYTES);
-        while let Some(block) = blocks.next_block()? {
-            // The last line of a file may have no line break
-            self.lines += memchr_iter(b'\n', block).count() as u64 + u64::from(block.last() != Some(&b'\n'));
-            for line in Lines::new(block) {
+        let wanted = &*self.type_predicate;
+        let typed = Mutex::new(&mut self.typed);
+        let types = Mutex::new(&mut self.types);
+        let lines = AtomicU64::new(0);
+        read_blocks(inputs, readers, open, Seen::new, |class_ids, chunk| {
+            lines.fetch_add(count_lines(&chunk) as u64, Ordering::Relaxed);
+            for line in Lines::new(&chunk) {
                 if !starts_with_predicate(line, &type_predicate) {
                     continue;
                 }
+                // A longer predicate with the same start is not the type predicate
                 if let Some((subject, predicate, object, _)) = parse_line(line) {
-                    // A longer predicate with the same start is not the type predicate
-                    if predicate == &*self.type_predicate && !matches!(object, Term::Datatype(_)) {
-                        let class = self.types.add(node_label(object), TypeKind::Class);
-                        self.typed.add(node_hash(subject), class);
+                    if predicate == wanted && !matches!(object, Term::Datatype(_)) {
+                        let name = node_label(object);
+                        let class = match class_ids.get(name) {
+                            Some(id) => *id,
+                            None => {
+                                let id = locked(&types).add(name, TypeKind::Class);
+                                class_ids.insert(name.into(), id);
+                                id
+                            }
+                        };
+                        locked(&typed).add(node_hash(subject), class);
                     }
                 }
             }
-        }
+            io::Result::Ok(())
+        })?;
+        self.lines += lines.into_inner();
         Ok(())
     }
 
     /// Second pass: one record per value of every node with a class, and the id of every predicate
-    /// and datatype. The chunks are parsed on the rayon threads; they share the node table, which
+    /// and datatype. The blocks are parsed on the rayon threads; they share the node table, which
     /// is read-only, and grow the other tables only for what no thread has seen yet. Once enough
-    /// lines show what share of them becomes a record, the record vector gets its size in one go.
-    fn read_constraints(&mut self, reader: &mut (impl Read + Send)) -> io::Result<()> {
+    /// lines show what share of them becomes a record, the record vector gets its size in one go,
+    /// within the budget of the sink; what does not fit in it goes into runs on disk.
+    fn read_constraints(&mut self, inputs: &[String], readers: usize, open: &Opener<'_>, scratch: &Scratch<'_>) -> io::Result<()> {
         let (undefined, blank) = (self.types.undefined, self.types.blank);
         let predicates = Mutex::new(&mut self.predicates);
         let types = Mutex::new(&mut self.types);
         let typed = &self.typed;
         let records = &self.records;
-        let (triples, malformed) = (AtomicU64::new(0), AtomicU64::new(0));
-        let (seen, sized) = (AtomicU64::new(self.seen), AtomicBool::new(self.sized));
+        let sizing = &self.sizing;
+        // One run is written at a time: a thread that would write one while another does waits for its turn
+        let writing = Mutex::new(());
+        let (triples, malformed, quads) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
         let lines = self.lines;
-        chunks(reader, CHUNK_BYTES)
-            .par_bridge()
-            .map_init(|| (Seen::new(), Seen::new()), |(predicate_ids, datatype_ids), chunk| {
-                let mut local = Vec::new();
-                let (parsed, skipped) = scan_chunk(
-                    &chunk?,
-                    &Scan { typed, undefined, blank },
-                    predicate_ids,
-                    datatype_ids,
-                    &predicates,
-                    &types,
-                    &mut local,
-                );
-                triples.fetch_add(parsed, Ordering::Relaxed);
-                malformed.fetch_add(skipped, Ordering::Relaxed);
-                locked(records).extend_from_slice(&local);
-                if !sized.load(Ordering::Relaxed) {
-                    let read = seen.fetch_add(parsed + skipped, Ordering::Relaxed) + parsed + skipped;
-                    if read >= SIZING_LINES && !sized.swap(true, Ordering::Relaxed) {
-                        let mut records = locked(records);
-                        let room = room_for(records.len(), read, lines).saturating_sub(records.len());
-                        records.reserve_exact(room);
+        read_blocks(inputs, readers, open, || (Seen::new(), Seen::new()), |(predicate_ids, datatype_ids), chunk| {
+            let mut local = Vec::new();
+            let (parsed, skipped, labelled) = scan_chunk(
+                &chunk,
+                &Scan { typed, undefined, blank },
+                predicate_ids,
+                datatype_ids,
+                &predicates,
+                &types,
+                &mut local,
+            );
+            triples.fetch_add(parsed, Ordering::Relaxed);
+            malformed.fetch_add(skipped, Ordering::Relaxed);
+            quads.fetch_add(labelled, Ordering::Relaxed);
+            // The lock on the records is held only to add to them and to take a run out: the run
+            // is sorted and written without it, so that the other threads go on parsing
+            let (mut held, turn, wait) = {
+                let mut sink = locked(records);
+                sizing.count(&mut sink, &local, parsed + skipped, lines);
+                let (held, due) = sink.take(&local);
+                let (mut turn, mut wait) = (None, false);
+                if due {
+                    match writing.try_lock() {
+                        Ok(guard) => turn = Some(guard),
+                        Err(TryLockError::Poisoned(error)) => turn = Some(error.into_inner()),
+                        // Another thread is writing a run: the parse goes on unless the records
+                        // would outgrow the budget or the chunk has no room
+                        Err(TryLockError::WouldBlock) => wait = held || sink.crowded(),
                     }
                 }
-                io::Result::Ok(())
-            })
-            .try_for_each(|result| result)?;
-        self.triples += triples.load(Ordering::Relaxed);
-        self.malformed += malformed.load(Ordering::Relaxed);
-        self.seen = seen.load(Ordering::Relaxed);
-        self.sized = sized.load(Ordering::Relaxed);
+                (held, turn, wait)
+            };
+            let mut turn = turn;
+            if wait {
+                turn = Some(locked(&writing));
+            }
+            if let Some(_turn) = turn {
+                // Another thread may have written a run while this one waited for its turn: then
+                // a chunk that waits goes in, and no run is due
+                let due = {
+                    let mut sink = locked(records);
+                    if held {
+                        let (still, _) = sink.take(&local);
+                        held = still;
+                        still
+                    } else {
+                        sink.full()
+                    }
+                };
+                if due {
+                    write_run(records, scratch)?;
+                }
+            }
+            if held {
+                locked(records).push(&local);
+            }
+            io::Result::Ok(())
+        })?;
+        self.triples += triples.into_inner();
+        self.malformed += malformed.into_inner();
+        self.quads += quads.into_inner();
         Ok(())
     }
 
+    /// Removes the runs on disk when the extraction fails
+    fn discard_runs(&mut self) {
+        locked(&mut self.records).discard();
+    }
+
     /// Sorts the records and builds a node shape per class
-    fn finish(mut self, namespace: &str) -> Shapes {
-        let mut records = std::mem::take(&mut self.records).into_inner().unwrap_or_else(|e| e.into_inner());
-        records.par_sort_unstable();
-
-        // Sorted by node and property, the records of one node and property are next to each other,
-        // and so are those of one value: a triple that occurs in several input files counts once.
-        #[derive(Default)]
-        struct Counted {
-            /// Nodes with the property
-            nodes: u64,
-            /// Of which with at most one value
-            single: u64,
-            /// Value type -> nodes with such a value, sorted by type
-            support: Vec<(u32, u64)>,
-        }
-        let mut counted: AHashMap<(u32, u32), Counted> = AHashMap::new();
-        let mut kinds: Vec<u32> = Vec::new();
-        let mut i = 0;
-        while i < records.len() {
-            let first = records[i];
-            let start = i;
-            i += 1;
-            while i < records.len() && records[i].node == first.node && records[i].prop == first.prop {
-                i += 1;
-            }
-            let group = &records[start..i];
-            kinds.clear();
-            let mut values = 0;
-            for (j, record) in group.iter().enumerate() {
-                if j > 0 && record.value == group[j - 1].value {
-                    continue; // the same value again
+    fn finish(mut self, namespace: &str) -> io::Result<Shapes> {
+        let mut sink = std::mem::take(&mut self.records).into_inner().unwrap_or_else(|e| e.into_inner());
+        let counted = if sink.runs.is_empty() {
+            sink.pending.par_sort_unstable();
+            let mut records = sink.pending.iter().copied().map(Ok);
+            self.count(&mut records)
+        } else {
+            let result = (|| {
+                // The records left in memory are the last run; the runs are then counted in the
+                // order of the sort
+                sink.pending.par_sort_unstable();
+                let dir = sink.dir.clone().expect("the directory of the runs");
+                if !sink.pending.is_empty() {
+                    let path = dir.join(format!("run{}", sink.runs.len()));
+                    write_records(&mut sink.pending.iter().copied().map(Ok), &path)?;
+                    sink.runs.push(path);
                 }
-                values += 1;
-                if record.value & HASHED == 0 {
-                    kinds.extend_from_slice(self.typed.classes_of(record.value as u32));
-                } else {
-                    kinds.push((record.value & TYPE_MASK) as u32);
-                }
-            }
-            // The support of a type is the number of nodes with a value of it, not that of values
-            kinds.sort_unstable();
-            kinds.dedup();
-            for class in self.typed.classes_of(first.node) {
-                let counted = counted.entry((*class, first.prop)).or_default();
-                counted.nodes += 1;
-                counted.single += (values <= 1) as u64;
-                for kind in &kinds {
-                    bump(&mut counted.support, *kind);
-                }
-            }
-        }
-        let record_count = records.len();
-        drop(records);
-
+                let mut merged = Merge::open(&sink.runs, &dir)?;
+                self.count(&mut merged)
+            })();
+            sink.discard();
+            result
+        };
+        drop(sink);
+        let (counted, record_count, distinct) = counted?;
         let local = |id: u32| local_name(self.types.name(id));
         let mut class_ids: Vec<u32> = (0..self.types.len() as u32)
             .filter(|id| self.typed.class_nodes(*id) > 0)
@@ -910,13 +1045,62 @@ impl Extraction {
             });
         }
 
-        Shapes {
+        Ok(Shapes {
             triples: self.triples,
             typed_nodes: self.typed.len(),
             classes: class_ids.len(),
             records: record_count,
+            distinct,
             shapes,
+        })
+    }
+
+    /// Counts records sorted by node, property and value: for every class and property the nodes
+    /// that have it, those with one value at most, and the support of every value type. Gives the
+    /// number of records and that of the distinct values
+    fn count(&self, records: &mut dyn Iterator<Item = io::Result<Record>>) -> io::Result<(AHashMap<(u32, u32), Counted>, u64, u64)> {
+        let mut counted: AHashMap<(u32, u32), Counted> = AHashMap::new();
+        let mut kinds: Vec<u32> = Vec::new();
+        let (mut total, mut distinct) = (0u64, 0u64);
+        let mut pending = records.next().transpose()?;
+        while let Some(first) = pending {
+            // Sorted by node and property, the records of one node and property are next to each
+            // other, and so are those of one value: a triple that occurs in several input files
+            // counts once
+            kinds.clear();
+            let (mut values, mut previous) = (0u64, None);
+            let mut value = first.value;
+            loop {
+                total += 1;
+                if previous != Some(value) {
+                    previous = Some(value);
+                    values += 1;
+                    if value & HASHED == 0 {
+                        kinds.extend_from_slice(self.typed.classes_of(value as u32));
+                    } else {
+                        kinds.push((value & TYPE_MASK) as u32);
+                    }
+                }
+                pending = records.next().transpose()?;
+                match pending {
+                    Some(next) if next.node == first.node && next.prop == first.prop => value = next.value,
+                    _ => break,
+                }
+            }
+            // The support of a type is the number of nodes with a value of it, not that of values
+            kinds.sort_unstable();
+            kinds.dedup();
+            for class in self.typed.classes_of(first.node) {
+                let counted = counted.entry((*class, first.prop)).or_default();
+                counted.nodes += 1;
+                counted.single += (values <= 1) as u64;
+                for kind in &kinds {
+                    bump(&mut counted.support, *kind);
+                }
+            }
+            distinct += values;
         }
+        Ok((counted, total, distinct))
     }
 
     fn value_kind(&self, kind: u32) -> ValueKind {
@@ -934,15 +1118,444 @@ fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+// ----- // RECORDS IN RUNS // -----
+
+/// What one class and one property have counted
+#[derive(Default)]
+struct Counted {
+    /// Nodes with the property
+    nodes: u64,
+    /// Of which with at most one value
+    single: u64,
+    /// Value type -> nodes with such a value, sorted by type
+    support: Vec<(u32, u64)>,
+}
+
+/// The records of the second pass. They stay in memory up to a budget: when half of it is
+/// reached, those records are sorted into a run on disk while the other half fills up again
+#[derive(Default)]
+struct RecordSink {
+    /// The records not sorted yet
+    pending: Vec<Record>,
+    /// The budget in records, and the number of them in memory at which they become a run
+    budget: usize,
+    flush_at: usize,
+    /// The capacity of the pending records once enough lines have shown how many they are: all of
+    /// them, within the budget. The vector is not grown beyond it, as growing a vector of that
+    /// size takes its old and its new memory at once: a run is written first. None until then
+    limit: Option<usize>,
+    /// Records of the run that is being written, which still count against the budget
+    in_flight: usize,
+    /// The sorted runs on disk, in the order written
+    runs: Vec<PathBuf>,
+    /// Their directory, made when the first one is written
+    dir: Option<PathBuf>,
+    /// The vector that held the last run, empty again and with its memory: the next pending
+    /// records go into it, so that the memory of the runs is used again rather than got anew
+    spare: Vec<Vec<Record>>,
+}
+
+impl RecordSink {
+    fn set_budget(&mut self, budget: usize) {
+        self.budget = budget.max(2);
+        self.flush_at = self.budget / 2;
+    }
+
+    fn push(&mut self, local: &[Record]) {
+        // A vector that is full doubles, which near the budget would take twice the memory: room
+        // is made in steps of an eighth of the budget instead, from a million records to 32
+        // million, and up to the limit. A chunk larger than the limit on its own gets that much
+        let full = self.pending.len() + local.len();
+        if full > self.pending.capacity() {
+            let step = (self.budget / 8).clamp(1 << 20, 1 << 25);
+            let wanted = full.max(self.pending.len() + step).min(self.limit.map_or(full, |limit| limit.max(full)));
+            self.pending.reserve_exact(wanted - self.pending.len());
+        }
+        self.pending.extend_from_slice(local);
+    }
+
+    /// Whether a chunk of records still fits in the pending vector; always so before its size
+    /// is known
+    fn room_for(&self, local: &[Record]) -> bool {
+        self.limit.is_none_or(|_| self.pending.len() + local.len() <= self.pending.capacity())
+    }
+
+    /// Adds a chunk of records, unless it does not fit once the vector has its size: then it
+    /// waits for a run to make room. A chunk too large for the vector on its own still goes in
+    /// when the vector is empty. Gives whether the chunk waits, and whether the records are due
+    /// for a run
+    fn take(&mut self, local: &[Record]) -> (bool, bool) {
+        let held = !self.room_for(local) && !self.pending.is_empty();
+        if !held {
+            self.push(local);
+        }
+        (held, held || self.full())
+    }
+
+    /// Gives the pending records their size at once: the room given, within the budget, and never
+    /// under an eighth of it nor under less than MIN_VECTOR_RECORDS, as the first lines may say
+    /// little about the others and a small vector makes for many small runs. From here on no
+    /// vector of them is larger than that
+    fn size(&mut self, room: usize) {
+        self.limit = Some(room.clamp((self.budget / 8).min(MIN_VECTOR_RECORDS), self.budget));
+        self.pending.reserve_exact(self.limit.unwrap().saturating_sub(self.pending.len()));
+    }
+
+    fn full(&self) -> bool {
+        self.flush_at > 0 && self.pending.len() >= self.flush_at
+    }
+
+    /// Whether, with a run being written, the records in memory and that run are at the budget
+    fn crowded(&self) -> bool {
+        self.pending.len() + self.in_flight >= self.budget
+    }
+
+    fn discard(&mut self) {
+        if let Some(dir) = self.dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Where the runs of records go when they do not fit in the budget
+struct Scratch<'a> {
+    /// The directory given with --scratch-dir; the output directory by default
+    given: Option<&'a str>,
+    output_dir: &'a str,
+    name: &'a str,
+    ram_gb: f64,
+    /// The memory in use after the first pass, which the RAM given has to share with the records
+    taken: usize,
+}
+
+impl Scratch<'_> {
+    /// The directory of the runs, under the one given or the output directory; the name of the
+    /// output and the id of the process tell runs apart
+    fn dir(&self) -> io::Result<PathBuf> {
+        let dir = Path::new(self.given.unwrap_or(self.output_dir)).join(format!("{}.{}-runs", self.name, std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", dir.display())))?;
+        Ok(dir)
+    }
+}
+
+/// Sorts the records in memory into a run on disk. Called with the turn to write runs and without
+/// the lock on the records, so that the other threads go on parsing while the sort takes the idle
+/// ones
+fn write_run(records: &Mutex<RecordSink>, scratch: &Scratch<'_>) -> io::Result<()> {
+    let (mut run, first, index) = {
+        let mut sink = locked(records);
+        let spare = sink.spare.pop().unwrap_or_else(|| {
+            // A vector that is new has the capacity of the records at once rather than grown
+            let mut fresh = Vec::new();
+            if let Some(limit) = sink.limit {
+                fresh.reserve_exact(limit);
+            }
+            fresh
+        });
+        let run = std::mem::replace(&mut sink.pending, spare);
+        sink.in_flight = run.len();
+        let first = sink.runs.is_empty();
+        (run, first, sink.runs.len())
+    };
+    run.par_sort_unstable();
+    let dir = {
+        let mut sink = locked(records);
+        match &sink.dir {
+            Some(dir) => dir.clone(),
+            None => sink_dir(&mut sink, scratch)?,
+        }
+    };
+    let path = dir.join(format!("run{index}"));
+    if first {
+        let budget = locked(records).budget;
+        if budget <= MIN_RECORD_BUDGET {
+            // It is the table of the nodes with a class that takes the RAM given, not the records
+            println!(
+                "The nodes with a class take {:.1} GB of the {} GB of --ram-gb: the value records are sorted into runs in {} and merged at the end",
+                scratch.taken as f64 / f64::from(1u32 << 30),
+                scratch.ram_gb,
+                dir.display()
+            );
+        } else {
+            println!(
+                "More value records than --ram-gb's {} GB leaves room for: they are sorted into runs in {} and merged at the end",
+                scratch.ram_gb,
+                dir.display()
+            );
+        }
+    }
+    write_records(&mut run.iter().copied().map(Ok), &path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("writing a run of value records to {}: {error}; give more with --ram-gb or another directory with --scratch-dir", path.display()),
+        )
+    })?;
+    run.clear();
+    let mut sink = locked(records);
+    sink.runs.push(path);
+    sink.spare.push(run);
+    sink.in_flight = 0;
+    Ok(())
+}
+
+/// The directory of the runs, made when the first one is written
+fn sink_dir(sink: &mut RecordSink, scratch: &Scratch<'_>) -> io::Result<PathBuf> {
+    let dir = scratch.dir()?;
+    sink.dir = Some(dir.clone());
+    Ok(dir)
+}
+
+/// Writes sorted records as a run: 16 bytes each
+fn write_records(records: &mut dyn Iterator<Item = io::Result<Record>>, path: &Path) -> io::Result<()> {
+    let mut out = BufWriter::with_capacity(RUN_BUFFER, File::create(path)?);
+    for record in records {
+        record?.write_to(&mut out)?;
+    }
+    out.flush()
+}
+
+/// The smallest record still unread of a run, with the run it comes from
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Head {
+    record: Record,
+    run: usize,
+}
+
+/// A sorted run on disk
+struct Run {
+    reader: BufReader<File>,
+    /// The bytes read at a time
+    buffer: usize,
+    raw: Vec<u8>,
+    pos: usize,
+}
+
+impl Run {
+    /// `buffer` bytes are read at a time; the buffers of all the runs together take MERGE_BYTES
+    fn open(path: &Path, buffer: usize) -> io::Result<Run> {
+        let file = File::open(path).map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))?;
+        Ok(Run { reader: BufReader::with_capacity(buffer, file), buffer, raw: Vec::new(), pos: 0 })
+    }
+
+    fn pop(&mut self) -> io::Result<Option<Record>> {
+        if self.pos == self.raw.len() {
+            // A buffer ends on a record: its size is a multiple of the size of one
+            self.raw.clear();
+            self.reader.by_ref().take(self.buffer as u64).read_to_end(&mut self.raw)?;
+            if self.raw.len() % RECORD_BYTES != 0 {
+                return Err(invalid("a run of value records does not end on a record"));
+            }
+            self.pos = 0;
+            if self.raw.is_empty() {
+                return Ok(None);
+            }
+        }
+        let record = Record::from_bytes(&self.raw[self.pos..self.pos + RECORD_BYTES]);
+        self.pos += RECORD_BYTES;
+        Ok(Some(record))
+    }
+}
+
+/// The records of the runs on disk, in the order of the sort
+struct Merge {
+    runs: Vec<Run>,
+    heads: BinaryHeap<Reverse<Head>>,
+}
+
+impl Merge {
+    /// The records of the runs on disk in `dir`, in the order of the sort
+    fn open(paths: &[PathBuf], dir: &Path) -> io::Result<Merge> {
+        Merge::in_rounds(paths, dir, MAX_OPEN_RUNS)
+    }
+
+    /// More runs than `at_once` are merged in rounds: in each, that many of them become one run
+    /// in `dir`
+    fn in_rounds(paths: &[PathBuf], dir: &Path, at_once: usize) -> io::Result<Merge> {
+        let at_once = at_once.max(2);
+        let mut paths: Vec<PathBuf> = paths.to_vec();
+        let mut round = 0;
+        while paths.len() > at_once {
+            paths = {
+                let (first, rest) = paths.split_at(at_once);
+                let path = dir.join(format!("merged{round}"));
+                let mut merged = Merge::open_runs(first)?;
+                write_records(&mut merged, &path)?;
+                Some(path).into_iter().chain(rest.iter().cloned()).collect()
+            };
+            round += 1;
+        }
+        Merge::open_runs(&paths)
+    }
+
+    fn open_runs(paths: &[PathBuf]) -> io::Result<Merge> {
+        // From 16 KiB to RUN_BUFFER each, in whole records, so that many runs take little memory
+        let buffer = (MERGE_BYTES / paths.len().max(1)).clamp(16 << 10, RUN_BUFFER) / RECORD_BYTES * RECORD_BYTES;
+        let mut merge = Merge { runs: Vec::with_capacity(paths.len()), heads: BinaryHeap::new() };
+        for (run, path) in paths.iter().enumerate() {
+            let mut source = Run::open(path, buffer)?;
+            if let Some(record) = source.pop()? {
+                merge.heads.push(Reverse(Head { record, run }));
+            }
+            merge.runs.push(source);
+        }
+        Ok(merge)
+    }
+}
+
+impl Iterator for Merge {
+    type Item = io::Result<Record>;
+
+    fn next(&mut self) -> Option<io::Result<Record>> {
+        let Reverse(head) = self.heads.pop()?;
+        Some(match self.runs[head.run].pop() {
+            Ok(Some(record)) => {
+                self.heads.push(Reverse(Head { record, run: head.run }));
+                Ok(head.record)
+            }
+            Ok(None) => Ok(head.record),
+            Err(error) => Err(error),
+        })
+    }
+}
+
+// ----- // READING // -----
+
+/// Opens an input as blocks
+type Opener<'a> = dyn Fn(&str) -> io::Result<Box<dyn Read + Send>> + Sync + 'a;
+
+/// The lines of a block, the last of which may have no line break
+fn count_lines(block: &[u8]) -> usize {
+    memchr_iter(b'\n', block).count() + usize::from(block.last() != Some(&b'\n'))
+}
+
+/// Bytes besides the records and the node table that a pass takes: the blocks on their way from
+/// the readers to the parsing threads
+fn read_overhead() -> usize {
+    (48 << 20) * rayon::current_num_threads().max(1) + (64 << 20)
+}
+
+/// The memory that this process has in RAM on Linux, in bytes; 0 where the OS does not say
+fn resident_bytes() -> usize {
+    // /proc/self/status has a line "VmRSS: <kibibytes> kB"
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            let line = status.lines().find(|line| line.starts_with("VmRSS:"))?;
+            Some(line.split_whitespace().nth(1)?.parse::<usize>().ok()? * 1024)
+        })
+        .unwrap_or(0)
+}
+
+/// Records that may stay in memory out of `ram` bytes once `taken` bytes are in use: in whole
+/// records, and never less than MIN_RECORD_BUDGET
+fn budget_from(ram: usize, taken: usize) -> usize {
+    (ram.saturating_sub(taken).saturating_sub(read_overhead()) / RECORD_BYTES).max(MIN_RECORD_BUDGET)
+}
+
+/// Sends a file as blocks that end on a line break. A reader whose blocks nobody takes any more
+/// ends instead of waiting for room for ever
+fn send_blocks(input: &str, reader: io::Result<Box<dyn Read + Send>>, send: &Sender<Vec<u8>>, stop: &AtomicBool) -> io::Result<()> {
+    let mut reader = reader.map_err(|error| io::Error::new(error.kind(), format!("{input}: {error}")))?;
+    for chunk in chunks(&mut reader, CHUNK_BYTES) {
+        let mut item = chunk?;
+        loop {
+            match send.send_timeout(item, Duration::from_secs(1)) {
+                Ok(()) => break,
+                // The parse is over, well or not
+                Err(SendTimeoutError::Disconnected(_)) => return Ok(()),
+                Err(SendTimeoutError::Timeout(back)) => {
+                    if stop.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    item = back;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reads the inputs with several readers at once and hands their blocks to `parse` on the rayon
+/// threads, each with the state that `make` gives it. At most `readers` files are open at a time
+/// and a few blocks are on their way, so a slow parse holds the readers back. The first error of
+/// reading is returned, also when the parse went on after it
+fn read_blocks<P, Make, Parse>(inputs: &[String], readers: usize, open: &Opener<'_>, make: Make, parse: Parse) -> io::Result<()>
+where
+    Make: Fn() -> P + Sync + Send,
+    P: Send,
+    Parse: Fn(&mut P, Vec<u8>) -> io::Result<()> + Sync + Send,
+{
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let failed: Mutex<Option<io::Error>> = Mutex::new(None);
+    let (send, receive) = bounded::<Vec<u8>>(4);
+    std::thread::scope(|scope| {
+        let (next, stop, failed) = (&next, &stop, &failed);
+        for _ in 0..readers.max(1).min(inputs.len()) {
+            let send = send.clone();
+            scope.spawn(move || loop {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let Some(input) = inputs.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                    return;
+                };
+                if let Err(error) = send_blocks(input, open(input), &send, &stop) {
+                    let mut failed = locked(&failed);
+                    if failed.is_none() {
+                        *failed = Some(error);
+                    }
+                    stop.store(true, Ordering::Relaxed);
+                    return;
+                }
+            });
+        }
+        drop(send); // the readers have their own senders: the channel ends when they are done
+        let parsed = receive.into_iter().par_bridge().map_init(make, parse).try_for_each(|result| result);
+        stop.store(true, Ordering::Relaxed); // no reader waits for room after a failed parse
+        if let Some(error) = locked(&failed).take() {
+            return Err(error);
+        }
+        parsed
+    })
+}
+
 /// Lines to have read before the record vector gets its size
 const SIZING_LINES: u64 = 4_000_000;
 
+/// When the vector of records gets its size: of the lines of the second pass read so far
+struct Sizing {
+    /// Lines to have read before the record vector gets its size
+    from: u64,
+    seen: AtomicU64,
+    sized: AtomicBool,
+}
+
+impl Sizing {
+    fn new() -> Self {
+        Sizing { from: SIZING_LINES, seen: AtomicU64::new(0), sized: AtomicBool::new(false) }
+    }
+
+    /// Counts the lines of a chunk. Once enough lines have shown how many records there are, the
+    /// vector of the records gets its size, and is not grown again from then on
+    fn count(&self, sink: &mut RecordSink, local: &[Record], lines: u64, total: u64) {
+        if !self.sized.load(Ordering::Relaxed) {
+            let read = self.seen.fetch_add(lines, Ordering::Relaxed) + lines;
+            if read >= self.from && !self.sized.swap(true, Ordering::Relaxed) {
+                sink.size(room_for(sink.pending.len() + local.len(), read, total));
+            }
+        }
+    }
+}
+
 /// How many records to make room for once `seen` lines have given `records` of them: their share
-/// of all lines, with a margin. Growing by doubling would end with up to twice the memory of the
-/// records unused.
+/// of all lines, with a margin. The share of the first lines is not that of all of them, and a
+/// vector that is too small costs a run on disk; one that is too large costs nothing, as the
+/// memory is taken only when records go into it. Growing by doubling would end with up to twice
+/// the memory of the records.
 fn room_for(records: usize, seen: u64, lines: u64) -> usize {
     let share = records as f64 / seen.max(1) as f64;
-    ((share * 1.02 + 0.001) * lines as f64) as usize
+    ((share * 1.25 + 0.001) * lines as f64) as usize
 }
 
 /// The ids a parsing thread has seen: the shared tables are asked only for the others
@@ -956,7 +1569,7 @@ struct Scan<'a> {
 }
 
 /// Second pass over one chunk: a record per triple of a node with a class. Gives the number of
-/// triples and of skipped lines.
+/// triples, of skipped lines and of those with a graph label.
 fn scan_chunk(
     chunk: &[u8],
     scan: &Scan,
@@ -965,14 +1578,15 @@ fn scan_chunk(
     predicates: &Mutex<&mut Interner>,
     types: &Mutex<&mut Types>,
     out: &mut Vec<Record>,
-) -> (u64, u64) {
-    let (mut triples, mut malformed) = (0, 0);
+) -> (u64, u64, u64) {
+    let (mut triples, mut malformed, mut labelled) = (0, 0, 0);
     for line in Lines::new(chunk) {
-        let Some((subject, predicate, object, object_bytes)) = parse_line(line) else {
+        let Some((subject, predicate, object, object_bytes, graph)) = parse_quad(line) else {
             malformed += !is_ignorable(line) as u64;
             continue;
         };
         triples += 1;
+        labelled += graph as u64;
         // Nodes without a class have no shape
         let Some(node) = scan.typed.get(node_hash(subject)) else {
             continue;
@@ -1002,7 +1616,7 @@ fn scan_chunk(
         };
         out.push(Record::new(node, prop, value));
     }
-    (triples, malformed)
+    (triples, malformed, labelled)
 }
 
 /// The id of the datatype of a literal
@@ -1136,7 +1750,9 @@ struct Shapes {
     triples: u64,
     typed_nodes: usize,
     classes: usize,
-    records: usize,
+    records: u64,
+    /// Value records that are distinct: a triple that occurs again is one value
+    distinct: u64,
     shapes: Vec<NodeShape>,
 }
 
@@ -1247,7 +1863,7 @@ fn write_shacl(out: &mut impl Write, shapes: &Shapes, rule: MaxCountRule, note: 
     let pm = crate::PrefixMap::new(&prefixes, None);
     let shape_of: AHashMap<&str, &str> = shapes.shapes.iter().map(|shape| (shape.class.as_str(), shape.label.as_str())).collect();
 
-    writeln!(out, "# SHACL shapes extracted with tbrdf extract-shapes{note}")?;
+    writeln!(out, "# SHACL shapes extracted with tbrdf {VERSION} extract-shapes{note}")?;
     writeln!(
         out,
         "# {} triples; {} nodes with a class in {} classes.",
@@ -1378,7 +1994,7 @@ fn write_shex(out: &mut impl Write, shapes: &Shapes, rule: MaxCountRule, note: &
     let pm = crate::PrefixMap::new(&prefixes, None);
     let shape_of: AHashMap<&str, &str> = shapes.shapes.iter().map(|shape| (shape.class.as_str(), shape.label.as_str())).collect();
 
-    writeln!(out, "# ShEx schema extracted with tbrdf extract-shapes{note}")?;
+    writeln!(out, "# ShEx schema extracted with tbrdf {VERSION} extract-shapes{note}")?;
     writeln!(out, "# {} triples; {} nodes with a class in {} shapes.", shapes.triples, shapes.typed_nodes, shapes.shapes.len())?;
     if note.is_empty() {
         writeln!(out, "# Every property and value type of the data is listed, so every node of it conforms.")?;
@@ -1480,10 +2096,39 @@ mod tests {
     }
 
     fn shapes_typed(ntriples: &str, type_predicate: &str) -> Shapes {
+        shapes_from(&[ntriples], type_predicate, usize::MAX)
+    }
+
+    /// An opener for texts that stand in for files named by their number
+    fn opener(texts: Vec<Vec<u8>>) -> impl Fn(&str) -> io::Result<Box<dyn Read + Send>> {
+        move |name: &str| -> io::Result<Box<dyn Read + Send>> { Ok(Box::new(Cursor::new(texts[name.parse::<usize>().expect("a number")].clone()))) }
+    }
+
+    /// The shapes of texts that stand in for files, with a budget of records that may stay in
+    /// memory; the runs on disk are removed at the end
+    fn shapes_from(texts: &[&str], type_predicate: &str, budget: usize) -> Shapes {
+        let open = opener(texts.iter().map(|text| text.as_bytes().to_vec()).collect());
+        let names: Vec<String> = (0..texts.len()).map(|n| n.to_string()).collect();
         let mut extraction = Extraction::new(type_predicate.as_bytes());
-        extraction.read_types(&mut Cursor::new(ntriples.as_bytes())).unwrap();
-        extraction.read_constraints(&mut Cursor::new(ntriples.as_bytes())).unwrap();
-        extraction.finish(SHAPES)
+        extraction.read_types(&names, 2, &open).unwrap();
+        locked(&mut extraction.records).set_budget(budget);
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        let given = std::env::temp_dir().join(format!("tbrdf_shapes_runs_{}_{}", std::process::id(), CALLS.fetch_add(1, Ordering::Relaxed)));
+        let given = given.to_string_lossy().into_owned();
+        let scratch = Scratch { given: Some(given.as_str()), output_dir: "", name: "test", ram_gb: 4.0, taken: 0 };
+        extraction.read_constraints(&names, 2, &open, &scratch).unwrap();
+        let shapes = extraction.finish(SHAPES).unwrap();
+        let runs = std::path::Path::new(&given).join(format!("test.{}-runs", std::process::id()));
+        assert!(!runs.exists(), "the runs are removed at the end");
+        let _ = std::fs::remove_dir(&given);
+        shapes
+    }
+
+    /// The SHACL of shapes as text, to compare two of them
+    fn shacl(shapes: &Shapes) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_shacl(&mut out, shapes, MaxCountRule::All, "").unwrap();
+        out
     }
 
     /// The property shape of a class for a predicate
@@ -1555,11 +2200,17 @@ mod tests {
         assert_eq!(show(r#"<http://ex.org/a> <http://ex.org/p> "say \"hi\"" ."#), r#"(http://ex.org/a http://ex.org/p xsd:string)["say \"hi\""]"#);
         assert_eq!(show(r#"<http://ex.org/a> <http://ex.org/p> "C:\\" ."#), r#"(http://ex.org/a http://ex.org/p xsd:string)["C:\\"]"#);
         assert!(show("\t <http://ex.org/a> <http://ex.org/p> <http://ex.org/b> .\r\n").starts_with("(http://ex.org/a"));
+        // N-Quads: the graph label is dropped, be it an IRI or a blank node
+        assert_eq!(show("<http://ex.org/a> <http://ex.org/p> <http://ex.org/b> <http://ex.org/g> ."), "(http://ex.org/a http://ex.org/p http://ex.org/b)[<http://ex.org/b>]");
+        assert_eq!(show("<http://ex.org/a> <http://ex.org/p> _:b _:g ."), "(http://ex.org/a http://ex.org/p _:b)[_:b]");
+        assert_eq!(show("<http://ex.org/a> <http://ex.org/p> \"Alice\" <http://ex.org/g> . # in a graph"), "(http://ex.org/a http://ex.org/p xsd:string)[\"Alice\"]");
         assert_eq!(
             show("<http://ex.org/a> <http://ex.org/p> <http://ex.org/b> . # comment"),
             "(http://ex.org/a http://ex.org/p http://ex.org/b)[<http://ex.org/b>]"
         );
-        for line in ["", "# a comment", "this is not RDF", r#"<http://ex.org/a> <http://ex.org/p> "unterminated ."#, "<http://ex.org/a> <http://ex.org/p> 5 .", r#"<http://ex.org/a> "a literal predicate" <http://ex.org/b> ."#, r#"<http://ex.org/a> <http://ex.org/p> <http://ex.org/b> ; <http://ex.org/q> <http://ex.org/c> ."#] {
+        for line in ["", "# a comment", "this is not RDF", r#"<http://ex.org/a> <http://ex.org/p> "unterminated ."#, "<http://ex.org/a> <http://ex.org/p> 5 .", r#"<http://ex.org/a> "a literal predicate" <http://ex.org/b> ."#, r#"<http://ex.org/a> <http://ex.org/p> <http://ex.org/b> ; <http://ex.org/q> <http://ex.org/c> ."#,
+            r#"<http://ex.org/a> <http://ex.org/p> <http://ex.org/b> "a literal is no graph" ."#,
+            "<http://ex.org/a> <http://ex.org/p> <http://ex.org/b> <http://ex.org/g> <http://ex.org/h> ."] {
             assert_eq!(show(line), "None", "{line}");
         }
     }
@@ -1739,9 +2390,9 @@ _:b1 <http://ex.org/doc> _:b2 .
         let mut all = Vec::new();
         write_shacl(&mut all, &shapes_of(PEOPLE), MaxCountRule::All, "").unwrap();
         let ttl = String::from_utf8(all).unwrap();
-        assert!(ttl.starts_with(
-            "# SHACL shapes extracted with tbrdf extract-shapes\n# 12 triples; 3 nodes with a class in 2 classes.\n"
-        ));
+        assert!(ttl.starts_with(&format!(
+            "# SHACL shapes extracted with tbrdf {VERSION} extract-shapes\n# 12 triples; 3 nodes with a class in 2 classes.\n"
+        )));
         assert!(ttl.contains("@prefix exorg: <http://ex.org/> .\n@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n@prefix sh: <http://www.w3.org/ns/shacl#> .\n@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n"));
         assert!(ttl.contains(
             r#"
@@ -1864,6 +2515,8 @@ PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
             max_count_rule: "all".to_string(),
             type_predicate: TYPE.to_string(),
             shape_namespace: SHAPES.to_string(),
+            ram_gb: 4.0,
+            scratch_dir: None,
             verbose: false,
         })
         .unwrap();
@@ -1874,9 +2527,9 @@ PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
         assert!(read("people_shapes.ttl").contains("<http://shaclshapes.org/support> 2 ;"));
         assert!(read("people_shapes.shex").contains("    exorg:age xsd:integer ? ;"));
         let pruned = read("people_shapes_c0.5_s1.shex");
-        assert!(pruned.starts_with(
-            "# ShEx schema extracted with tbrdf extract-shapes Pruned: only value types with a confidence above 0.5 are listed.\n"
-        ));
+        assert!(pruned.starts_with(&format!(
+            "# ShEx schema extracted with tbrdf {VERSION} extract-shapes Pruned: only value types with a confidence above 0.5 are listed.\n"
+        )));
         assert_eq!(pruned.matches(" EXTRA rdf:type {").count(), 2);
         assert!(read("people_shapes_c0.5_s1.ttl").contains("sh:datatype xsd:string ;\n    sh:nodeKind sh:Literal ;"));
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1922,29 +2575,99 @@ PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
         // The second file repeats a triple of the first and adds one
         let first = format!("<http://ex.org/a> <{TYPE}> <{PERSON}> .\n<http://ex.org/a> <http://ex.org/name> \"A\" .\n");
         let second = format!("<http://ex.org/a> <http://ex.org/name> \"A\" .\n<http://ex.org/a> <http://ex.org/knows> <http://ex.org/b> .\n");
-        let mut extraction = Extraction::new(TYPE.as_bytes());
-        for file in [&first, &second] {
-            extraction.read_types(&mut Cursor::new(file.as_bytes())).unwrap();
-        }
-        for file in [&first, &second] {
-            extraction.read_constraints(&mut Cursor::new(file.as_bytes())).unwrap();
-        }
-        let shapes = extraction.finish(SHAPES);
+        let shapes = shapes_from(&[&first, &second], TYPE, usize::MAX);
         assert_eq!(shapes.triples, 4);
         assert_eq!(shapes.records, 4);
         let name = prop(&shapes, PERSON, "http://ex.org/name");
         assert_eq!((name.nodes, name.single), (1, 1));
         assert_eq!(supports(name), [(datatype(STRING), 1)]);
+
+        // The same when the records are sorted into runs of a few records each
+        let in_runs = shapes_from(&[&first, &second], TYPE, 3);
+        assert_eq!((in_runs.records, in_runs.distinct), (4, 3));
+        assert_eq!(shacl(&in_runs), shacl(&shapes));
     }
 
     #[test]
     fn the_record_vector_is_sized_from_the_first_lines() {
-        // The share of all lines, with a margin of a few percent
+        // The share of all lines, with a margin of a quarter
         let room = room_for(996_000, 1_000_000, 40_000_000);
-        assert!((40_676_000..=40_677_000).contains(&room), "{room}");
+        assert!((49_839_000..=49_841_000).contains(&room), "{room}");
         let room = room_for(2_000_000, 4_000_000, 10_000_000);
-        assert!((5_109_900..=5_110_100).contains(&room), "{room}");
+        assert!((6_259_900..=6_260_100).contains(&room), "{room}");
         assert!(room_for(0, 4_000_000, 10_000_000) < 10_100);
+    }
+
+    #[test]
+    fn a_chunk_that_does_not_fit_waits_for_a_run() {
+        let zero = Record { node: 0, prop: 0, value: 0 };
+        let records = |n: u64| (0..n).map(|value| Record { value, ..zero }).collect::<Vec<Record>>();
+        // Counts the lines of a chunk, sizes the vector once, and takes the chunk
+        fn add(sizing: &Sizing, sink: &mut RecordSink, local: &[Record], lines: u64, total: u64) -> (bool, bool) {
+            sizing.count(sink, local, lines, total);
+            sink.take(local)
+        }
+        let few = records(100);
+        let some = records(400);
+        // Before the size is known nothing waits: a chunk goes in whatever the vector holds
+        let mut sink = RecordSink::default();
+        sink.set_budget(1_000);
+        assert_eq!(sink.take(&few), (false, false));
+        assert_eq!(sink.take(&few), (false, false));
+        assert_eq!((sink.pending.len(), sink.limit), (200, None));
+        // A budget of 2,000,000 records: a run is due from 1,000,000. Sized for what the first
+        // lines show, 400 records of 1,000 lines out of a million: 501,000 records
+        let sizing = Sizing { from: 1, ..Sizing::new() };
+        let mut sink = RecordSink::default();
+        sink.set_budget(2_000_000);
+        assert_eq!(add(&sizing, &mut sink, &some, 1_000, 1_000_000), (false, false));
+        assert_eq!((sink.limit, sink.pending.capacity(), sink.pending.len()), (Some(501_000), 501_000, 400));
+        // Full: the chunk waits, and the records are due for a run. The vector is not grown
+        sink.pending.extend(std::iter::repeat_n(zero, 500_600));
+        assert_eq!(add(&sizing, &mut sink, &some, 1, 1_000_000), (true, true));
+        assert_eq!((sink.pending.len(), sink.pending.capacity()), (501_000, 501_000));
+        // After the run the chunk goes in, into a vector of the same size
+        sink.pending.clear();
+        assert_eq!(add(&sizing, &mut sink, &some, 1, 1_000_000), (false, false));
+        assert_eq!((sink.pending.len(), sink.pending.capacity()), (400, 501_000));
+
+        // Little in the first lines, 100 records of 1,000: an eighth of the budget at least
+        let sizing = Sizing { from: 1, ..Sizing::new() };
+        let mut sink = RecordSink::default();
+        sink.set_budget(2_000_000);
+        assert_eq!(add(&sizing, &mut sink, &few, 1_000, 1_000_000), (false, false));
+        assert_eq!((sink.limit, sink.pending.capacity()), (Some(250_000), 250_000));
+
+        // A budget of 1,000 records: a run is due from half of it, and with every chunk after
+        let sizing = Sizing { from: 1, ..Sizing::new() };
+        let mut sink = RecordSink::default();
+        sink.set_budget(1_000);
+        assert_eq!(add(&sizing, &mut sink, &few, 1, 1_000_000), (false, false));
+        assert_eq!(sink.pending.capacity(), 1_000);
+        for _ in 0..3 {
+            assert_eq!(add(&sizing, &mut sink, &few, 1, 1_000_000), (false, false));
+        }
+        assert_eq!(add(&sizing, &mut sink, &few, 1, 1_000_000), (false, true));
+        assert_eq!(sink.pending.len(), 500);
+        for _ in 0..5 {
+            assert_eq!(add(&sizing, &mut sink, &few, 1, 1_000_000), (false, true));
+        }
+        assert_eq!((sink.pending.len(), sink.pending.capacity()), (1_000, 1_000));
+        // Full: the chunk waits, and the vector is not grown
+        assert_eq!(add(&sizing, &mut sink, &few, 1, 1_000_000), (true, true));
+        assert_eq!((sink.pending.len(), sink.pending.capacity()), (1_000, 1_000));
+        // A chunk too large for the vector on its own is not held back when the vector is empty
+        sink.pending.clear();
+        let large = records(1_100);
+        assert_eq!(add(&sizing, &mut sink, &large, 1, 1_000_000), (false, true));
+        assert_eq!(sink.pending.len(), 1_100);
+
+        // A large budget and nothing in the first lines: a GiB of records at least
+        let sizing = Sizing { from: 1, ..Sizing::new() };
+        let mut sink = RecordSink::default();
+        sink.set_budget(usize::MAX);
+        assert_eq!(add(&sizing, &mut sink, &[], 1_000_000, 2_000_000), (false, false));
+        assert_eq!((sink.limit, sink.pending.capacity()), (Some(67_108_864), 67_108_864));
     }
 
     #[test]
@@ -1962,5 +2685,115 @@ PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
             unique_names(["a", "b", "a", "a", "b"].into_iter().map(String::from)),
             ["a", "b", "a_2", "a_3", "b_2"]
         );
+    }
+    #[test]
+    fn n_quads_are_read_without_their_graph_labels() {
+        // The same triples, each in a named graph
+        let quads = PEOPLE.replace(" .\n", " <http://ex.org/graph> .\n");
+        assert_eq!(shacl(&shapes_typed(&quads, TYPE)), shacl(&shapes_typed(PEOPLE, TYPE)));
+
+        let open = opener(vec![quads.as_bytes().to_vec()]);
+        let names = vec!["0".to_string()];
+        let mut extraction = Extraction::new(TYPE.as_bytes());
+        extraction.read_types(&names, 2, &open).unwrap();
+        locked(&mut extraction.records).set_budget(usize::MAX);
+        let scratch = Scratch { given: None, output_dir: "", name: "test", ram_gb: 4.0, taken: 0 };
+        extraction.read_constraints(&names, 2, &open, &scratch).unwrap();
+        assert_eq!((extraction.triples, extraction.quads, extraction.malformed), (12, 12, 0));
+        assert_eq!(extraction.typed.len(), 3);
+    }
+
+    #[test]
+    fn many_runs_give_the_shapes_of_the_records_in_memory() {
+        // 3,000 people who know two others each; every triple is in both files, as in a graph
+        // that spans files
+        let mut text = String::new();
+        for i in 0..3_000 {
+            text.push_str(&format!("<http://ex.org/p{i}> <{TYPE}> <{PERSON}> .\n"));
+            text.push_str(&format!("<http://ex.org/p{i}> <http://ex.org/name> \"p{i}\" .\n"));
+            text.push_str(&format!("<http://ex.org/p{i}> <http://ex.org/knows> <http://ex.org/p{}> .\n", (i + 1) % 3_000));
+            text.push_str(&format!("<http://ex.org/p{i}> <http://ex.org/knows> <http://ex.org/p{}> .\n", (i + 7) % 3_000));
+        }
+        let in_memory = shapes_from(&[&text, &text], TYPE, usize::MAX);
+        let in_runs = shapes_from(&[&text, &text], TYPE, 2_000);
+        assert_eq!((in_memory.records, in_memory.distinct), (24_000, 12_000));
+        assert_eq!((in_runs.records, in_runs.distinct), (24_000, 12_000));
+        assert_eq!(shacl(&in_runs), shacl(&in_memory));
+        let knows = prop(&in_runs, PERSON, "http://ex.org/knows");
+        assert_eq!((knows.nodes, knows.single), (3_000, 0)); // two values each: the repeats count once
+    }
+
+    #[test]
+    fn runs_merge_in_the_order_of_the_sort() {
+        let dir = std::env::temp_dir().join(format!("tbrdf_shapes_merge_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let records: Vec<Record> = (0..10_000u64).map(|i| Record { node: (i % 37) as u32, prop: (i % 11) as u32, value: i }).collect();
+        // Five runs: every fifth record, each sorted
+        let paths: Vec<PathBuf> = (0..5).map(|r| dir.join(format!("run{r}"))).collect();
+        for (r, path) in paths.iter().enumerate() {
+            let mut run: Vec<Record> = (r..records.len()).step_by(5).map(|i| records[i]).collect();
+            run.sort_unstable();
+            write_records(&mut run.iter().copied().map(Ok), path).unwrap();
+        }
+        let merged: Vec<Record> = Merge::open(&paths, &dir).unwrap().map(Result::unwrap).collect();
+        let mut sorted = records.clone();
+        sorted.sort_unstable();
+        assert_eq!(merged, sorted);
+        // Fewer runs at once than there are: merged in rounds, to the same records
+        let merged: Vec<Record> = Merge::in_rounds(&paths, &dir, 2).unwrap().map(Result::unwrap).collect();
+        assert_eq!(merged, sorted);
+        let made: Vec<String> =
+            std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        // Five runs, two at a time: (0, 1), (that, 2), (that, 3) are runs on disk before the last merge
+        let mut made: Vec<_> = made.into_iter().filter(|name| name.starts_with("merged")).collect();
+        made.sort();
+        assert_eq!(made, ["merged0", "merged1", "merged2"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn input_in_another_format_is_an_error_and_writes_nothing() {
+        let dir = std::env::temp_dir().join(format!("tbrdf_tables_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let table = dir.join("table.tsv");
+        std::fs::write(&table, "sample\tread\nS1\t20\n").unwrap();
+        let result = extract_shapes(&ExtractOptions {
+            inputs: vec![table.to_string_lossy().into_owned()],
+            output_dir: dir.join("out").to_string_lossy().into_owned(),
+            name: None,
+            format: "both".to_string(),
+            prune: None,
+            max_count_rule: "all".to_string(),
+            type_predicate: TYPE.to_string(),
+            shape_namespace: SHAPES.to_string(),
+            ram_gb: 4.0,
+            scratch_dir: None,
+            verbose: false,
+        });
+        let error = result.err().expect("a table is not RDF");
+        assert!(error.to_string().contains("nothing is written"), "{error}");
+        assert!(!dir.join("out").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_budget_leaves_room_for_the_table_of_classes() {
+        let gib = 1u64 << 30;
+        // 8 GiB, less the table of the classed nodes and the blocks on their way, in whole records
+        let ram = 8 * gib as usize;
+        let room = budget_from(ram, 300 << 20);
+        assert_eq!(room * RECORD_BYTES, (ram - (300 << 20) - read_overhead()) / RECORD_BYTES * RECORD_BYTES);
+        // A table larger than the RAM given still leaves the smallest budget
+        assert_eq!(budget_from(gib as usize, gib as usize), MIN_RECORD_BUDGET);
+        assert_eq!(budget_from(0, 0), MIN_RECORD_BUDGET);
+        // The extraction counts the table, or the memory that the process has when that is more
+        let mut extraction = Extraction::new(TYPE.as_bytes());
+        let open = opener(vec![PEOPLE.as_bytes().to_vec()]);
+        let names = vec!["0".to_string()];
+        extraction.read_types(&names, 2, &open).unwrap();
+        let taken = resident_bytes().max(extraction.typed.table_bytes());
+        let budget = extraction.budget_records(8.0) as isize - budget_from(8 * gib as usize, taken) as isize;
+        assert!(budget.unsigned_abs() <= (4 << 20) / RECORD_BYTES, "{budget}");
+        assert_eq!(extraction.budget_records(0.0), MIN_RECORD_BUDGET);
     }
 }
